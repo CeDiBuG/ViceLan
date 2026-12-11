@@ -54,15 +54,12 @@ pub struct Peer {
 /// What the HUD says.
 #[derive(Debug, Clone, Default)]
 pub struct Status {
-    /// The Multiplayer tab's switch: off means nothing is sent.
+    /// In a session (hosting or joined): off means nothing is sent.
     pub enabled: bool,
     pub connected: bool,
-    pub node: String,
-    /// The node's id, which a public lobby is rejoined by.
-    pub node_id: String,
+    /// The server this game dials (`IP:port`).
+    pub server: String,
     pub code: String,
-    /// A public lobby's id (`public::…`); empty for a private one.
-    pub room: String,
     pub lobby: String,
     /// The name this player is in the lobby under.
     pub name: String,
@@ -81,42 +78,19 @@ pub struct Status {
     pub lan_error: String,
 }
 
-/// A public lobby the service lists, as the Addons page shows it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Room {
-    pub id: String,
-    pub node: String,
-    pub class: String,
-    pub status: String,
-    pub players: u32,
-    pub max: u32,
-    pub full: bool,
-    pub region: String,
-}
-
-/// What the Addons page asks the net thread to do.  The thread owns the
-/// socket; the fiber only ever queues these.
+/// What the menu asks the net thread to do.  The thread owns the socket; the
+/// fiber only ever queues these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Switch the mod on or off (`enabled` in the file too).
-    Enabled(bool),
-    /// Play under another name: the session drops and rejoins its lobby.
-    Name(String),
-    /// Leave whatever we are in and create a lobby of our own.
-    Create { public: bool },
-    /// Leave whatever we are in and join a private lobby by its code.
-    JoinCode(String),
-    /// Leave whatever we are in and join a listed lobby by its id.
-    JoinRoom { id: String, node: String },
-    /// Leave, and stay out until told otherwise.
+    /// Run the server in this game on `port` and open its lobby, under `code`
+    /// (empty: keep the one in the settings, or make one up).
+    Host { port: u16, max_players: u32, code: String },
+    /// Join the lobby `code` on the server at `addr` (`IP` or `IP:port`).
+    Join { addr: String, code: String },
+    /// Leave the lobby and stop hosting.
     Leave,
-    /// Fetch the public lobby list again.
-    Refresh,
-    /// Use the relay of another PC of the LAN (`IP:port`); empty goes back to
-    /// nothing (no server).
-    LanHost(String),
-    /// Run a relay in this game, for the other PCs of the LAN.
-    LanServe(bool),
+    /// Play under another name: the session drops and dials the same lobby.
+    Name(String),
 }
 
 pub struct Shared {
@@ -139,22 +113,10 @@ pub struct Shared {
     /// Bumped when the session must drop and dial again (a rename, a new
     /// lobby); the relay loop compares it with the one it started with.
     epoch: AtomicU64,
-    /// The public lobby list the net thread last fetched.
-    rooms: Mutex<Rooms>,
-    /// Until when the page wants the list kept fresh.
-    ask: Mutex<Option<Instant>>,
     /// Rounds this game fired, waiting for the net thread to send them.
     fired: Mutex<Vec<Shot>>,
     /// Rounds the other players fired, waiting for the fiber to fire them here.
     shots: Mutex<Vec<(String, Shot)>>,
-}
-
-/// The public lobby list, and what went wrong fetching it.
-#[derive(Debug, Clone, Default)]
-pub struct Rooms {
-    pub list: Vec<Room>,
-    pub error: String,
-    pub at: Option<Instant>,
 }
 
 impl Default for Shared {
@@ -175,37 +137,23 @@ impl Shared {
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
             epoch: AtomicU64::new(0),
-            rooms: Mutex::new(Rooms::default()),
-            ask: Mutex::new(None),
             fired: Mutex::new(Vec::new()),
             shots: Mutex::new(Vec::new()),
         }
     }
 
-    /// Queues one menu action for the net thread.
-    ///
-    /// Anything but a refresh also drops the session in progress: the thread
-    /// that owns the socket only looks at the queue between two sessions, so
-    /// without this a player inside a lobby could not leave it, create another
-    /// one or join one -- the action would sit there until the socket died.
+    /// Queues one menu action for the net thread, and drops the session in
+    /// progress: the thread that owns the socket only looks at the queue
+    /// between two sessions, so without this a player in a lobby could not
+    /// leave it or go to another one.
     pub fn ask(&self, command: Command) {
-        let refresh = command == Command::Refresh;
-        let queued = if let Ok(mut queue) = self.commands.lock() {
-            // One refresh is enough, however many times the page asks.
-            if refresh && queue.iter().any(|c| *c == Command::Refresh) {
-                return;
-            }
+        if let Ok(mut queue) = self.commands.lock() {
             queue.push(command);
-            true
-        } else {
-            false
-        };
-        if queued && !refresh {
-            self.bump_epoch();
         }
+        self.bump_epoch();
     }
 
-    /// Everything the page asked since the last call, oldest first.
+    /// Everything the menu asked since the last call, oldest first.
     pub fn take_commands(&self) -> Vec<Command> {
         self.commands.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     }
@@ -217,29 +165,6 @@ impl Shared {
 
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
-    }
-
-    /// The list is wanted for the next few seconds: the page is open on it.
-    pub fn ask_lobbies(&self) {
-        if let Ok(mut until) = self.ask.lock() {
-            *until = Some(Instant::now() + Duration::from_secs(10));
-        }
-    }
-
-    pub fn lobbies_asked(&self) -> bool {
-        self.ask.lock().ok().and_then(|u| *u).is_some_and(|until| Instant::now() < until)
-    }
-
-    pub fn set_rooms(&self, list: Vec<Room>, error: String) {
-        if let Ok(mut rooms) = self.rooms.lock() {
-            rooms.list = list;
-            rooms.error = error;
-            rooms.at = Some(Instant::now());
-        }
-    }
-
-    pub fn rooms(&self) -> Rooms {
-        self.rooms.lock().map(|r| r.clone()).unwrap_or_default()
     }
 
     /// One round this game fired, for the net thread.  A burst can produce
@@ -457,13 +382,11 @@ mod tests {
     fn menu_actions_are_queued_once_and_taken_once() {
         let s = Shared::new();
         assert!(s.take_commands().is_empty());
-        s.ask(Command::Refresh);
-        s.ask(Command::Refresh);
-        s.ask(Command::Create { public: true });
-        s.ask(Command::JoinCode("ABC234".into()));
+        s.ask(Command::Leave);
+        s.ask(Command::Join { addr: "192.168.1.20".into(), code: "ABC234".into() });
         assert_eq!(
             s.take_commands(),
-            vec![Command::Refresh, Command::Create { public: true }, Command::JoinCode("ABC234".into())]
+            vec![Command::Leave, Command::Join { addr: "192.168.1.20".into(), code: "ABC234".into() }]
         );
         assert!(s.take_commands().is_empty());
     }
@@ -471,12 +394,11 @@ mod tests {
     #[test]
     fn a_menu_action_drops_the_session_it_was_asked_in() {
         let s = Shared::new();
-        let before = s.epoch();
-        // A refresh is not a reason to leave the lobby we are in.
-        s.ask(Command::Refresh);
-        assert_eq!(s.epoch(), before);
-        // Leaving, creating or joining one is: the socket is dropped for it.
-        for command in [Command::Leave, Command::Create { public: true }, Command::JoinCode("ABC234".into())] {
+        for command in [
+            Command::Leave,
+            Command::Host { port: 7777, max_players: 8, code: String::new() },
+            Command::Name("moi".into()),
+        ] {
             let epoch = s.epoch();
             s.ask(command);
             assert_ne!(s.epoch(), epoch);
@@ -489,23 +411,6 @@ mod tests {
         let before = s.epoch();
         s.bump_epoch();
         assert_ne!(s.epoch(), before);
-    }
-
-    #[test]
-    fn the_menu_asks_for_the_list_and_gets_it() {
-        let s = Shared::new();
-        assert!(!s.lobbies_asked());
-        s.ask_lobbies();
-        assert!(s.lobbies_asked());
-        s.set_rooms(
-            vec![Room { id: "public::1".into(), players: 2, ..Room::default() }],
-            String::new(),
-        );
-        let rooms = s.rooms();
-        assert_eq!(rooms.list.len(), 1);
-        assert_eq!(rooms.list[0].players, 2);
-        assert!(rooms.error.is_empty());
-        assert!(rooms.at.is_some());
     }
 
     #[test]

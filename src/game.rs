@@ -21,7 +21,8 @@ use crate::live::Live;
 use crate::model;
 use crate::net;
 use crate::proto::{Gun, Ride, Shot, World};
-use crate::share::{Local, Peer, Shared, Status};
+use crate::menu::{Action, Draw, Menu, View};
+use crate::share::{Command, Local, Peer, Shared, Status};
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -88,6 +89,7 @@ type FnLog = unsafe extern "system" fn(*const u8);
 type FnSpawnPed = unsafe extern "system" fn(u64, Vec3, f32, *mut Entity) -> i32;
 type FnKeyboard = unsafe extern "system" fn(u32, u16, u8, i32, i32, i32, i32);
 type FnKeyboardRegister = unsafe extern "system" fn(FnKeyboard);
+type FnBlockGameInput = unsafe extern "system" fn(u32);
 
 struct Hook {
     script_register: FnScriptRegister,
@@ -102,6 +104,7 @@ struct Hook {
     notify: Option<FnNotify>,
     log: Option<FnLog>,
     keyboard_register: Option<FnKeyboardRegister>,
+    block_game_input: Option<FnBlockGameInput>,
 }
 
 impl Hook {
@@ -135,6 +138,7 @@ impl Hook {
             notify: unsafe { symbol(module, "showNotification") },
             log: unsafe { symbol(module, "logLine") },
             keyboard_register: unsafe { symbol(module, "keyboardHandlerRegister") },
+            block_game_input: unsafe { symbol(module, "blockGameInput") },
         })
     }
 }
@@ -237,7 +241,7 @@ mod id {
     /// earlier engines use: `joaat("motionstate_walk")` and its siblings.
     /// Unchecked on this build.
     pub const FORCE_PED_MOTION_STATE: u64 = 0xB0A8_F235_0D76_9A2F;
-    /// The ground under a point: Kerosene's `groundZ` (teleports, bodyguards,
+    /// The ground under a point: the usual `groundZ` (teleports, bodyguards,
     /// parked cars).  The legs test lays its lines only on flat ground.
     pub const GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD: u64 = 0x9CE6_1954_D5D6_3565;
     pub const MOTION_WALK: u64 = 0xD827_C3DB;
@@ -245,7 +249,7 @@ mod id {
     pub const MOTION_SPRINT: u64 = 0xBD88_17DB;
     pub const MOTION_IDLE: u64 = 0x9072_A713;
     // The legs test's probe and the guided ways (`gait=8`, `9`, `10`): the
-    // movement orders Kerosene gives in game, with its own arguments, and the
+    // movement orders a trainer gives in game, with its own arguments, and the
     // ped groups its bodyguards walk in.
     pub const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834C_DF67_555C_B075;
     pub const TASK_GO_TO_COORD_ANY_MEANS: u64 = 0x8705_C177_A43B_B734;
@@ -273,7 +277,7 @@ mod id {
     /// `joaat("SCRIPT_TASK_…")` and `joaat("TASK_…")`.
     pub const SCRIPT_TASK_ANY_MEANS_NAME: u64 = 0x9339_9E79;
     pub const TASK_ANY_MEANS_NAME: u64 = 0xF91D_F93B;
-    // The push (`gait=12`, `13`): Kerosene's Run Speed force, and what it
+    // The push (`gait=12`, `13`): the Run Speed trick force, and what it
     // checks before it pushes (never in the air, where a push adds up).
     pub const APPLY_FORCE_TO_ENTITY: u64 = 0xCCC0_F63B_0EA1_70A2;
     pub const IS_PED_ON_FOOT: u64 = 0x4C80_A64D_FE01_1982;
@@ -297,7 +301,7 @@ mod id {
     pub const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
     pub const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
     // Guns: what is in a hand, where a shot goes, and who it hurts.  Each of
-    // these is a native Kerosene calls in game (see its `weapons.cpp`).
+    // these is a native a trainer calls in game.
     /// Writes the weapon in the ped's hands, as a hash, into the pointer given.
     pub const GET_CURRENT_PED_WEAPON: u64 = 0x465F_E2AB_C578_1BB4;
     /// TRUE while the ped is firing: the edge of it is what one round is.
@@ -439,14 +443,14 @@ unsafe fn carry(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
 
 /// The last cell of `SET_ENTITY_COORDS_NO_OFFSET`: the native takes three flags
 /// *and a float* after the position (`Entity, Vector3, BOOL, BOOL, BOOL,
-/// float` in ViceHook's `natives.h`), and Kerosene passes `-1.0` there in every
+/// float` in ViceHook's `natives.h`), and a trainer passes `-1.0` there in every
 /// call it makes.  With the cell missing the engine read whatever the previous
 /// native had pushed.
 const NO_RADIUS: u64 = (-1.0f32).to_bits() as u64;
 
 /// [`carry`] for a ped that is walking on a task: the same placement, with the
 /// native's first two flags set.  They are the engine's "keep the tasks" and
-/// "keep the IK" (the order the earlier engines have, and the values Kerosene's
+/// "keep the IK" (the order the earlier engines have, and the values a trainer's
 /// own per-frame placement of a running ped uses: `TRUE, TRUE, FALSE, -1.0`).
 /// With them at `0` every placement throws the ped's tasks away, which is why a
 /// double that was given a walk *and* placed once per frame never took a step.
@@ -487,7 +491,7 @@ unsafe fn keep_task(hook: &Hook, ped: Entity) {
 
 /// The last two cells of a walk task and its time limit, as each way of giving
 /// legs passes them.  The game's own name for the last float is not known; it
-/// is the one Kerosene's lab passes `0.0` in and this mod's own street walk
+/// is the one the native tests passes `0.0` in and this mod's own street walk
 /// (`task_walk`, the walk that plays on the host's pedestrians) `0.5`.  With
 /// `0.0` (`gait=7`, the first patches) the task was never seen running on a
 /// double in one game: status 7 from the first frame, blend ratio `0.00`.
@@ -511,7 +515,7 @@ fn walk_cells(mode: u8) -> WalkCells {
 
 /// The walk a double is given: `TASK_GO_STRAIGHT_TO_COORD`, the move-blend
 /// ratio itself (1 walks, 2 runs, 3 sprints), the time limit and the last cell
-/// of [`walk_cells`], the rest as both Kerosene's lab and the street walk pass
+/// of [`walk_cells`], the rest as both the native tests and the street walk pass
 /// them.
 unsafe fn task_stride(hook: &Hook, ped: Entity, to: [f32; 3], blend: f32, cells: WalkCells) {
     let [a, b] = ped.cells();
@@ -619,7 +623,7 @@ fn trial_names(trial: legs::Trial) -> (u64, u64) {
     }
 }
 
-/// Ends every task a ped has at once: what Kerosene does to each bodyguard it
+/// Ends every task a ped has at once: what a trainer does to each bodyguard it
 /// spawns before it gives it anything ("a ped created into gunfire is already
 /// fleeing by the time we get the handle").
 unsafe fn clear_now(hook: &Hook, ped: Entity) {
@@ -627,7 +631,7 @@ unsafe fn clear_now(hook: &Hook, ped: Entity) {
     unsafe { call(hook, id::CLEAR_PED_TASKS_IMMEDIATELY, &[a, b, 0, 0]) };
 }
 
-/// `TASK_GO_TO_COORD_ANY_MEANS`, with the arguments Kerosene's lab gives it
+/// `TASK_GO_TO_COORD_ANY_MEANS`, with the arguments the native tests gives it
 /// (`goto`): no vehicle, no flags, `-1.0` last.
 unsafe fn task_any_means(hook: &Hook, ped: Entity, to: [f32; 3], blend: f32) {
     let [a, b] = ped.cells();
@@ -641,13 +645,13 @@ unsafe fn task_any_means(hook: &Hook, ped: Entity, to: [f32; 3], blend: f32) {
     }
 }
 
-/// `TASK_WANDER_STANDARD`, with the arguments Kerosene's lab gives it.
+/// `TASK_WANDER_STANDARD`, with the arguments the native tests gives it.
 unsafe fn task_wander(hook: &Hook, ped: Entity) {
     let [a, b] = ped.cells();
     unsafe { call(hook, id::TASK_WANDER_STANDARD, &[a, b, u64::from(10.0f32.to_bits()), 10]) };
 }
 
-/// `TASK_FOLLOW_TO_OFFSET_OF_ENTITY`, with the arguments Kerosene gives its
+/// `TASK_FOLLOW_TO_OFFSET_OF_ENTITY`, with the arguments a trainer gives its
 /// bodyguards (`engine_vicehook.cpp`, `ped::follow`): `offset` from `leader`
 /// in its own frame, at the move-blend ratio `blend`, for as long as it takes
 /// (`-1`), stopping within 0.75 m, and following on after it has arrived.
@@ -704,14 +708,14 @@ unsafe fn ped_state(hook: &Hook, ped: Entity) -> String {
 
 // ---- The hidden guide (`gait=8`, `9`, `10`) ----------------------------------
 //
-// Kerosene's bodyguards walk under larp, where the walk order is refused: they
+// trainer bodyguards walk under larp, where the walk order is refused: they
 // are given its follow order after the player and are members of the player's
 // ped group.  A double has no player to follow, so it is given one: a ped of
 // its own, hidden, frozen and without collision, put a couple of metres ahead
 // of where the double is drawn, every frame.  The double follows it on the
 // same order (`8`, `9`), or as the leader of a ped group of their own (`10`).
 
-/// The model a guide is made of: a street model, as Kerosene's bodyguards are.
+/// The model a guide is made of: a street model, as trainer bodyguards are.
 /// Nobody sees it.
 const GUIDE_MODEL: &str = "g_m_m_guardia_00";
 
@@ -747,7 +751,7 @@ struct Guide {
 const GUIDE_CHECK: Duration = Duration::from_secs(3);
 const GUIDE_SET_OFF: Duration = Duration::from_secs(1);
 
-/// What makes a guide invisible and keeps it out of the world's way: Kerosene's
+/// What makes a guide invisible and keeps it out of the world's way: a trainer's
 /// own way of hiding a ped (`game.cpp`, `hide`), and nothing it could react to.
 unsafe fn hide_guide(hook: &Hook, ped: Entity) {
     let [a, b] = ped.cells();
@@ -772,7 +776,7 @@ unsafe fn put_guide(hook: &Hook, ped: Entity, p: [f32; 3], h: f32) {
     }
 }
 
-/// A ped group led by `leader` with `member` in it, the way Kerosene's
+/// A ped group led by `leader` with `member` in it, the way a trainer's
 /// bodyguards join the player's: no teleporting to the leader (the pop that
 /// looks like a respawn).  `None` when the game gives no group.
 unsafe fn make_group(hook: &Hook, leader: Entity, member: Entity) -> Option<Entity> {
@@ -806,9 +810,9 @@ const STAND_SETTLE: Duration = Duration::from_secs(1);
 const HEADING_SLACK: f32 = 0.25;
 
 /// Pushes a double on its own legs towards its spot (`gait=12`, `13`) the way
-/// Kerosene's Run Speed pushes the player (`player.cpp`, `runBoost`): a force
+/// the Run Speed trick pushes the player: a force
 /// of type 1 in the ped's own frame, only while it is on foot and on the
-/// ground (in the air a push adds up frame after frame: Kerosene saw one fling
+/// ground (in the air a push adds up frame after frame: a trainer saw one fling
 /// the player 230 m), and not while it falls, jumps, climbs, vaults or lies in
 /// a ragdoll; with `legs`, only while the engine says it walks, runs or
 /// sprints, so that a double with no legs is not slid along.  Returns the
@@ -848,7 +852,7 @@ unsafe fn push_double(
         None => legs::push_with(here, goal, h, [0.0; 2], most)?,
     };
     let [xy, z] = pack([force[0], force[1], 0.0]);
-    // Kerosene's call: type 1, no offset, bone 0, direction and force in the
+    // The call: type 1, no offset, bone 0, direction and force in the
     // ped's own frame, the up vector ignored.
     unsafe { call(hook, id::APPLY_FORCE_TO_ENTITY, &[a, b, 1, xy, z, 0, 0, 0, 1, 1, 1, 0, 1]) };
     Some(dv)
@@ -1476,7 +1480,7 @@ unsafe fn delete(hook: &Hook, e: Entity) {
 //
 // `GET_PED_NEARBY_PEDS` / `_VEHICLES` do not fill the buffer they are given:
 // they write a pointer to the game's own managed array in its first cell.
-// Kerosene read that layout in game on 2026-12-02 — element count at qword 2,
+// That layout was read in game on 2026-12-02 — element count at qword 2,
 // then 16-byte entity references from qword 5 — and every reference is checked
 // with `DOES_ENTITY_EXIST` before it is used.
 unsafe fn scan_managed(hook: &Hook, native: u64, who: Entity, third: Option<u64>) -> Option<Vec<Entity>> {
@@ -1707,7 +1711,7 @@ fn on_street(street: ([f32; 2], f32), p: [f32; 3]) -> bool {
 /// The engine's population types that are its own random street life: GTA V's
 /// permanent, parked, patrol, scenario and ambient kinds.  7 is a mission's
 /// own, which is also what anything a script made reads as: this mod's
-/// puppets, Kerosene's bodyguards and spawns, a story mission's cast.
+/// puppets, trainer bodyguards and spawns, a story mission's cast.
 const RANDOM_POPULATION: std::ops::RangeInclusive<u32> = 1..=5;
 
 /// Takes the game's own pedestrians and traffic off a client's street, a few
@@ -1777,7 +1781,7 @@ unsafe fn sweep_city(
         if !RANDOM_POPULATION.contains(&kind) || !on_street(street, at) || taken >= SWEEP_MOST {
             continue;
         }
-        // As Kerosene deletes one (tested there): ours first, then gone by
+        // As a trainer deletes one (tested there): ours first, then gone by
         // its own native, and by the generic one if that left it standing.
         let mut reference = e;
         unsafe {
@@ -1815,7 +1819,7 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
 //
 // ViceHook's `spawnPed` finds the calling script program through the game's TLS
 // block at gs:[0x58][16]. On this build the game keeps it on another slot, so
-// the call comes back FALSE every time (Kerosene ran into the same wall and
+// the call comes back FALSE every time (a trainer ran into the same wall and
 // wrote the sequence itself, `src/spawn.cpp`). This is that sequence, for the
 // one build ViceHook supports: find the program on any TLS slot, take the ped
 // create-task token of its type table, call the game's async create native,
@@ -1826,11 +1830,11 @@ mod create {
 
     /// The game's PE timestamp: the only build ViceHook supports (1.0.2.1).
     const BUILD: u32 = 1_794_606_036;
-    /// The engine's strong-handle helpers (Kerosene's numbers, build 1.0.2.1).
+    /// The engine's strong-handle helpers (the known numbers, build 1.0.2.1).
     const PIN_RVA: u64 = 0x381_A110;
     const UNPIN_RVA: u64 = 0x205_D410;
     /// The ped and vehicle create-task types, and the game's async create
-    /// natives (Kerosene's `spawn.cpp`, read off build 1.0.2.1).
+    /// natives (read off build 1.0.2.1).
     const PED_TASK: u64 = 0x50C4_00F3_3D4A_0D55;
     const VEHICLE_TASK: u64 = 0xB160_382E_3F59_FF92;
     const CREATE_PED: u64 = 0x84FA_C91E_D5FE_7B56;
@@ -1914,7 +1918,7 @@ mod create {
             if token == 0 {
                 return Err("this script program has no ped task type".into());
             }
-            // The cells the game's own scripts pass (Kerosene's spawn.cpp):
+            // The cells the game's own scripts pass (read off build 1.0.2.1):
             // model, position (two cells), heading, three flags, -15793149 as a
             // u32, two zero cells, then the type token.
             let mut cells = [0u64; 14];
@@ -2101,7 +2105,7 @@ mod create {
             if token == 0 {
                 return Err("this script program has no vehicle task type".into());
             }
-            // Kerosene's cells for a vehicle (spawn.cpp): model, two zeros, -1
+            // The known cells for a vehicle: model, two zeros, -1
             // in the high half, position, heading, 0x10100, two zeros, -1.0f
             // in the high half, two zeros, then the type token.
             let mut cells = [0u64; 14];
@@ -2141,7 +2145,7 @@ mod create {
 
         /// Puts `item` (a weapon's hash) in `ped`'s inventory: the game's own
         /// item give, which is the one that reaches a story character's ped.
-        /// The block and the cells are Kerosene's `giveItemRaw`, and the last
+        /// The block and the cells are the known `giveItemRaw`, and the last
         /// cell is landing 0 -- equip it if there is room on the body.
         pub fn give(&mut self, hook: &Hook, ped: Entity, item: u32) -> Result<(), String> {
             if item == 0 {
@@ -2156,7 +2160,7 @@ mod create {
                 return Err("this script program has no task type".into());
             }
             let [a, b] = ped.cells();
-            // Kerosene's cells, in its order: the two zero qwords at the head
+            // the known cells, in its order: the two zero qwords at the head
             // of the block, the item, its count (1, `-1` in the high half), the
             // reason the game's scripts use, then the landing.
             let cells = [
@@ -2334,7 +2338,7 @@ const BULLET_SPEED: f32 = 300.0;
 const DEFAULT_DAMAGE: i32 = 22;
 
 /// One round's damage, by the group the game itself puts the weapon in
-/// (`GET_WEAPONTYPE_GROUP` answers `joaat("GROUP_…")`, Kerosene checked it in
+/// (`GET_WEAPONTYPE_GROUP` answers `joaat("GROUP_…")`, checked in
 /// game).  A shotgun is on the high side because one event is one blast; the
 /// melee groups fire nothing at all.
 const WEAPON_GROUPS: [(&str, i32); 11] = [
@@ -2602,23 +2606,6 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
 static HUD: AtomicBool = AtomicBool::new(true);
 
-/// The shared state, once `boot` has made it: the addon page reads it.
-pub(crate) fn shared() -> Option<&'static Arc<Shared>> {
-    SHARED.get()
-}
-
-/// The settings as the mod has them now; `None` before the file was read.
-pub(crate) fn live_config() -> Option<Config> {
-    LIVE.get()
-        .map(|live| live.config())
-        .or_else(|| CONFIG.get().cloned())
-}
-
-/// Whether the status line is on; the addon page's switch mirrors it.
-pub(crate) fn hud_shown() -> bool {
-    HUD.load(Ordering::Relaxed)
-}
-
 /// The key held down to show the player list, as a virtual-key code (`0`: no
 /// key).  Set from `players_key` when the mod boots.
 static LIST_KEY: AtomicU32 = AtomicU32::new(0);
@@ -2696,7 +2683,7 @@ const LEGS_REACH: f32 = 12.0;
 const LEGS_FLAT: f32 = 0.6;
 /// How often the ground along the lines is sampled, in metres.
 const LEGS_SAMPLE: f32 = 2.0;
-/// The far copy's model: a gang member's, the one Kerosene's own bodyguards
+/// The far copy's model: a gang member's, the one trainer bodyguards
 /// are made of -- and they follow the player on a movement task.  Beside the
 /// near copy (the model other players are drawn with), it tells a model that
 /// will not walk from a way of walking it that does not work.
@@ -2791,7 +2778,7 @@ const PROBE_GIVE_UP: Duration = Duration::from_secs(25);
 /// Where the probe looks for a pedestrian of the street, around the player.
 const STREET_REACH: f32 = 60.0;
 /// The follow trial's offsets from the player (right, forward), near copy and
-/// far copy: behind them, one on each side, as Kerosene lays out its guards.
+/// far copy: behind them, one on each side, as a trainer lays out its guards.
 const FOLLOW_OFFSETS: [[f32; 2]; 2] = [[-1.2, -1.5], [1.2, -1.5]];
 
 /// One ped in a trial.
@@ -2846,7 +2833,7 @@ impl Probe {
 }
 
 /// A pedestrian of the street near `p` to give the walk order to: on foot,
-/// alive, not a player, not a mission entity (Kerosene's bodyguards and this
+/// alive, not a player, not a mission entity (trainer bodyguards and this
 /// mod's doubles are), and with flat, open ground [`legs::TRIAL_REACH`] metres
 /// away from it in some direction.  The point is the one in front of it if it
 /// stands, behind it if it is walking: a walk that turns back is not its own.
@@ -3067,7 +3054,7 @@ unsafe fn probe_frame(
             legs_note(
                 hook,
                 &format!(
-                    "probe: your ped group (Kerosene's bodyguards walk in it): {}",
+                    "probe: your ped group (trainer bodyguards walk in it): {}",
                     if group.valid() { format!("0x{:X}:{:X}", group.a, group.b) } else { "none".to_string() }
                 ),
             );
@@ -3139,7 +3126,7 @@ unsafe fn ground_z(hook: &Hook, at: [f32; 3]) -> Option<f32> {
 /// How far over a ped's position the ground under it is asked for from: over
 /// its head, under the ceiling of a room.
 const HEAD_ROOM: f32 = 1.5;
-/// The height Kerosene asks for the ground from (`game.cpp`, `groundZ`, the
+/// The height a trainer asks for the ground from (`groundZ`, the
 /// call it checked in game): over everything, so the answer is the topmost
 /// surface of the place.
 const SKY: f32 = 1000.0;
@@ -3166,7 +3153,7 @@ unsafe fn ground_from(hook: &Hook, at: [f32; 3], from: f32) -> Option<f32> {
 
 /// How far over the ground a peer at `at` is, as far as this game knows: `None`
 /// where it has no ground (too far from the player for the street to be
-/// there).  Asked from the sky first, as Kerosene asks: with nothing over the
+/// there).  Asked from the sky first, as a trainer asks: with nothing over the
 /// peer that is the ground under it.  Under a roof, a bridge or the ground
 /// itself the floor is asked for from over the peer's head instead, a reading
 /// used only once `checked` (see `legs::Gauge`); with something over a peer
@@ -3202,7 +3189,7 @@ unsafe fn standing(hook: &Hook, ped: Entity) -> bool {
 /// Why `lines` are no place for the copies, if they are not: ground that is not
 /// within [`LEGS_FLAT`] of the ground under the player at `p`, or something
 /// across the way the copies would walk (a wall, a railing, a car), found with
-/// the synchronous line probe Kerosene checked in game.  A probe that fails
+/// the synchronous line probe was checked in game.  A probe that fails
 /// finds nothing, so it can only miss a wall, never refuse open ground.
 unsafe fn no_room(hook: &Hook, p: [f32; 3], lines: &[legs::Anchor], me: Entity) -> Option<String> {
     let Some(under) = (unsafe { ground_z(hook, p) }) else {
@@ -3408,7 +3395,7 @@ unsafe fn legs_banner(hook: &Hook, banner: &Banner) {
     let middle = match (step, trial) {
         _ if !laid => "walk a few steps onto flat, open ground, then stand still for 2 seconds".to_string(),
         _ if !drawn => {
-            "the copies are not here yet (Multi\\legs-test.log says why if they never come)".to_string()
+            "the copies are not here yet (ViceLAN\\legs-test.log says why if they never come)".to_string()
         }
         (Some(step), _) => format!(
             "next way in {:.0} s   -   near copy: player model   -   far copy: bodyguard model",
@@ -3841,7 +3828,7 @@ struct Stream {
     first: HashMap<u64, Instant>,
 }
 
-/// A car every build streams in (a Kerosene spawn that loaded on both PCs):
+/// A car every build streams in (a spawn that loaded on both PCs):
 /// what a peer's car is drawn as when its own model will not come.
 const FALLBACK_CAR: u64 = 0xEAAF_21F3_8026_627D;
 /// How long a peer's own car gets to stream in before the fallback is used.
@@ -4219,7 +4206,7 @@ impl Neighbourhood {
 /// and an ambient ped, so a name the game never loads still leaves something on
 /// screen.
 /// The models a puppet may be made of, in the order they are tried: the
-/// configured one, then two ambient pedestrians taken from Kerosene's own code
+/// configured one, then two ambient pedestrians taken from known spawns
 /// (so the build has them), then the protagonist, so a typo in `settings.ini`
 /// still leaves the other players something to see.
 fn model_names(configured: &str) -> Vec<String> {
@@ -4365,7 +4352,7 @@ pub fn start(module: Module) {
     // A raw handle is not `Send`; the integer is, and it is the same value.
     let handle = module as usize;
     let _ = std::thread::Builder::new()
-        .name("multi-boot".into())
+        .name("vicelan-boot".into())
         .spawn(move || unsafe { boot(handle as Module) });
 }
 
@@ -4389,11 +4376,20 @@ unsafe fn boot(module: Module) {
     LIST_KEY.store(crate::config::key_code(&cfg.players_key), Ordering::Relaxed);
     let _ = CONFIG.set(cfg.clone());
 
-    log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
-    log_line(hook, &format!("settings: lobby_code={:?} sync_hz={} model={}", cfg.lobby_code, cfg.sync_hz, cfg.ped_model));
+    log_line(hook, &format!("ViceLAN {}: menu on {}", crate::VERSION, cfg.menu_key.to_ascii_uppercase()));
+    log_line(
+        hook,
+        &format!(
+            "settings: session={} mode={} sync_hz={} model={}",
+            cfg.enabled,
+            cfg.mode.as_str(),
+            cfg.sync_hz,
+            cfg.ped_model
+        ),
+    );
     log_line(hook, &format!("legs: gait={} legs_test={}", cfg.gait, cfg.legs_test));
     if cfg.legs_test != 0
-        && let Some((settings, _)) = config_files(module)
+        && let Some(settings) = config_file(module)
         && let Some(folder) = settings.parent()
     {
         let _ = LEGS_LOG.set(folder.join("legs-test.log"));
@@ -4402,7 +4398,7 @@ unsafe fn boot(module: Module) {
         legs_note(
             hook,
             &format!(
-                "---- legs test, {}-{:02}-{:02}: Kerosene Multi {}, gait={} legs_test={}",
+                "---- legs test, {}-{:02}-{:02}: ViceLAN {}, gait={} legs_test={}",
                 t.year,
                 t.month,
                 t.day,
@@ -4423,27 +4419,22 @@ unsafe fn boot(module: Module) {
         }
     });
 
-    // The settings file is re-read while the game runs (the Addons page and a
-    // hand edit both change it), and what the mod does is written back once a
-    // second for anything outside the game to read.
-    let live = Arc::new(match config_files(module) {
-        Some((settings, status)) => Live::new(settings, status, cfg.clone()),
+    // The settings file is re-read while the game runs: the menu writes it,
+    // and a hand edit counts too.
+    let live = Arc::new(match config_file(module) {
+        Some(settings) => Live::new(settings, cfg.clone()),
         // No folder to read or write: the settings stay the ones from startup.
-        None => Live::new(PathBuf::new(), PathBuf::new(), cfg.clone()),
+        None => Live::new(PathBuf::new(), cfg.clone()),
     });
     let _ = LIVE.set(Arc::clone(&live));
-    let published = Arc::clone(&live);
-    let watched = Arc::clone(&shared);
-    let _ = std::thread::Builder::new()
-        .name("multi-live".into())
-        .spawn(move || loop {
-            published.reload();
-            published.publish(&watched.status(), watched.peers().len());
-            std::thread::sleep(Duration::from_millis(1000));
-        });
+    let watched = Arc::clone(&live);
+    let _ = std::thread::Builder::new().name("vicelan-live".into()).spawn(move || loop {
+        watched.reload();
+        std::thread::sleep(Duration::from_millis(1000));
+    });
 
     let _ = std::thread::Builder::new()
-        .name("multi-net".into())
+        .name("vicelan-net".into())
         .spawn(move || net::run(shared, live, log));
 
     if let Some(register) = hook.keyboard_register {
@@ -4469,8 +4460,10 @@ fn list_held() -> bool {
     key != 0 && (unsafe { GetAsyncKeyState(key as i32) } as u16) & 0x8000 != 0
 }
 
-/// F8 shows and hides the status line.
-unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
+/// Every key goes to the menu's queue ([`crate::input`]); F8 shows and hides
+/// the status line.
+unsafe extern "system" fn on_key(key: u32, _repeats: u16, scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
+    crate::input::on_key(key, scan, up_now == 0);
     const VK_F8: u32 = 0x77;
     if key == VK_F8 && was_down == 0 && up_now != 0 {
         HUD.fetch_xor(true, Ordering::Relaxed);
@@ -4520,7 +4513,11 @@ impl Load {
 unsafe extern "system" fn script_main() {
     let Some(hook) = HOOK.get() else { return };
     let Some(shared) = SHARED.get() else { return };
-    let cfg = CONFIG.get().cloned().unwrap_or_default();
+    let mut cfg = CONFIG.get().cloned().unwrap_or_default();
+    let mut menu = Menu::new();
+    let mut linger = false;
+    let started = Instant::now();
+    let mut next_settings = Instant::now();
     let mut models = Models::new(
         model_candidates(&cfg.ped_model),
         model_names(&cfg.ped_model),
@@ -4559,6 +4556,14 @@ unsafe extern "system" fn script_main() {
                 now,
             )
         };
+        unsafe { menu_frame(hook, shared, &mut menu, &mut linger, started) };
+        // What the menu's Options change reaches the pass within a second.
+        if now >= next_settings {
+            next_settings = now + Duration::from_secs(1);
+            if let Some(live) = LIVE.get() {
+                cfg = live.config();
+            }
+        }
         // Said only in a lobby: alone there is nothing of ours to weigh.
         if let Some(line) = load.add(now.elapsed(), Instant::now())
             && shared.status().connected
@@ -4911,7 +4916,7 @@ unsafe fn tick(
         // A spot that has stopped moving is a peer standing (or a late
         // packet): no push along a way nobody is going any more.
         let push = if moved { velocity } else { [0.0; 3] };
-        // A peer off the ground (flying in Kerosene's noclip, on a ladder,
+        // A peer off the ground (flying in a noclip, on a ladder,
         // swimming, or where this game has no floor) cannot be walked after:
         // its double is placed where its packets say on every frame, moved or
         // not, as a double with no legs is (and so that one hanging in the air
@@ -5229,6 +5234,80 @@ mod ink {
     pub const BAD: u32 = 0xFF6E6EFF;
 }
 
+// ---- The menu ----------------------------------------------------------------
+//
+// [`crate::menu`] is the whole menu; this is where it meets the game: the keys
+// ViceHook heard, the actions carried out, the keyboard kept from the game
+// while it is open, and its boxes and text painted.
+
+unsafe fn menu_frame(hook: &Hook, shared: &Shared, menu: &mut Menu, linger: &mut bool, started: Instant) {
+    let Some(live) = LIVE.get() else { return };
+    let mut cfg = live.config();
+    let menu_vk = match crate::config::key_code(&cfg.menu_key) {
+        0 => 0x76, // F7
+        code => code,
+    };
+    crate::input::set_menu_key(menu_vk);
+    let ms = started.elapsed().as_millis() as u64;
+    let status = shared.status();
+    let peers: Vec<String> = shared.peers().into_iter().map(|(_, peer)| peer.name).collect();
+
+    for key in crate::input::take() {
+        let view = View { status: &status, cfg: &cfg, peers: &peers, hud: HUD.load(Ordering::Relaxed), ms };
+        let actions = menu.input(key, &view, menu_vk);
+        for action in actions {
+            act(shared, live, action);
+        }
+        cfg = live.config();
+    }
+    crate::input::set_capture(menu.is_open());
+
+    // The keyboard is the menu's while it is open, and stays so until the keys
+    // that closed it are let go: the Enter that joined is not the game's.
+    let held = [crate::menu::vk::ESC, crate::menu::vk::ENTER, crate::menu::vk::BACK, menu_vk]
+        .into_iter()
+        .any(crate::input::held);
+    let blocking = menu.is_open() || (*linger && held);
+    *linger = blocking;
+    if blocking && let Some(block) = hook.block_game_input {
+        unsafe { block(VH_BLOCK_KEYBOARD) };
+    }
+
+    let view = View { status: &status, cfg: &cfg, peers: &peers, hud: HUD.load(Ordering::Relaxed), ms };
+    for item in menu.draw(&view) {
+        match item {
+            Draw::Rect { x, y, w, h, rgba } => unsafe { rect(hook, x, y, w, h, rgba) },
+            Draw::Text { text: line, x, y, size, rgba, align } => unsafe { text(hook, &line, x, y, size, rgba, align) },
+        }
+    }
+}
+
+/// `VH_BLOCK_KEYBOARD`: ViceHook keeps the keyboard from the game this frame.
+const VH_BLOCK_KEYBOARD: u32 = 1;
+
+fn act(shared: &Shared, live: &Live, action: Action) {
+    match action {
+        Action::Host { port, max_players, code } => shared.ask(Command::Host { port, max_players, code }),
+        Action::Join { addr, code } => shared.ask(Command::Join { addr, code }),
+        Action::Leave => shared.ask(Command::Leave),
+        Action::Name(name) => shared.ask(Command::Name(name)),
+        Action::Hud(on) => set_ui(shared, on),
+        Action::Entities(on) => {
+            let mut cfg = live.config();
+            cfg.entities = on;
+            live.save(&cfg);
+        }
+        Action::EntMax(n) => {
+            let mut cfg = live.config();
+            cfg.ent_max = n;
+            live.save(&cfg);
+        }
+        Action::Copy(text) => {
+            crate::input::set_clipboard(&text);
+        }
+    }
+}
+
 unsafe fn hud(hook: &Hook, shared: &Shared) {
     let status = shared.status();
     // One notification per status change, not one per frame.
@@ -5263,12 +5342,12 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
         rect(hook, left, top, 0.0032, STATUS_HEIGHT, edge);
         rect(hook, left, top + STATUS_HEIGHT - 0.0012, STATUS_WIDTH, 0.0012, ink::LINE);
         let y = top + (STATUS_HEIGHT - STATUS_SIZE) * 0.5;
-        text(hook, "MULTI", left + 0.016, y, STATUS_SIZE, ink::ACCENT, 0);
-        text(hook, &detail, left + 0.080, y, STATUS_SIZE, tint, 0);
-        if status.connected && !status.node.is_empty() {
+        text(hook, "LAN", left + 0.016, y, STATUS_SIZE, ink::ACCENT, 0);
+        text(hook, &detail, left + 0.060, y, STATUS_SIZE, tint, 0);
+        if status.connected {
             text(
                 hook,
-                &short_node(&status.node),
+                &format!("{} ms", status.ping_ms),
                 left + STATUS_WIDTH - 0.014,
                 y,
                 STATUS_SIZE - 0.002,
@@ -5362,15 +5441,6 @@ const LIST_LINE: f32 = 0.024;
 const LIST_HEAD: f32 = 0.026;
 const LIST_WIDTH: f32 = 0.52;
 
-/// Names the service accepts: 2 to 20 of `A-Z a-z 0-9 _ . -`.
-pub(crate) fn valid_name(name: &str) -> bool {
-    let len = name.chars().count();
-    (2..=20).contains(&len)
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-}
-
 /// The status line on or off, and remembered in the settings file.
 pub(crate) fn set_ui(shared: &Shared, shown: bool) {
     HUD.store(shown, Ordering::Relaxed);
@@ -5380,7 +5450,7 @@ pub(crate) fn set_ui(shared: &Shared, shown: bool) {
         live.save(&cfg);
     }
     shared.update(|s| {
-        s.note = if shown { "Multi: UI shown" } else { "Multi: UI hidden (F8 shows it)" }.into()
+        s.note = if shown { "ViceLAN: status line shown" } else { "ViceLAN: status line hidden (F8)" }.into()
     });
 }
 
@@ -5397,7 +5467,8 @@ fn clip(text: &str, chars: usize) -> String {
 /// itself, and its tint.
 fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32) {
     if !status.enabled {
-        return (ink::MUTED, "off    Addons > Kerosene Multi".into(), ink::DIM);
+        let key = CONFIG.get().map(|c| c.menu_key.to_ascii_uppercase()).unwrap_or_else(|| "F7".into());
+        return (ink::MUTED, format!("not in a lobby    {key}: menu"), ink::DIM);
     }
     if !status.connected {
         return if status.error.is_empty() {
@@ -5409,8 +5480,6 @@ fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32)
     let mut parts: Vec<String> = Vec::new();
     if !status.code.is_empty() {
         parts.push(status.code.clone());
-    } else if !status.room.is_empty() {
-        parts.push(short_id(&status.room));
     }
     parts.push(if max == 0 {
         players.to_string()
@@ -5422,21 +5491,6 @@ fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32)
     }
     let edge = if status.role == "host" { ink::ACCENT } else { ink::OK };
     (edge, parts.join("   /   "), ink::TEXT)
-}
-
-/// A public lobby's id without its prefix, cut to what fits.
-fn short_id(room: &str) -> String {
-    room.strip_prefix("public::").unwrap_or(room).chars().take(8).collect()
-}
-
-/// A node id cut down to what fits on the line.
-fn short_node(node: &str) -> String {
-    const KEEP: usize = 18;
-    if node.chars().count() <= KEEP {
-        return node.to_string();
-    }
-    let head: String = node.chars().take(KEEP - 2).collect();
-    format!("{head}..")
 }
 
 /// A filled box; skipped when it would be invisible.  `rgba` is ViceHook's
@@ -5464,15 +5518,13 @@ unsafe fn text(hook: &Hook, line: &str, x: f32, y: f32, size: f32, rgba: u32, al
 
 // ---- Settings --------------------------------------------------------------
 
-/// `Multi/settings.ini` (edited by Kerosene's tab and by hand) and
-/// `Multi/status.ini` (written here for that tab), beside the `.asi`.
-fn config_files(module: Module) -> Option<(PathBuf, PathBuf)> {
-    let folder = module_dir(module)?.join("Multi");
-    Some((folder.join("settings.ini"), folder.join("status.ini")))
+/// `ViceLAN/settings.ini`, beside the `.asi`: written by the menu, and by hand.
+fn config_file(module: Module) -> Option<PathBuf> {
+    Some(module_dir(module)?.join("ViceLAN").join("settings.ini"))
 }
 
 fn load_config(module: Module) -> Config {
-    let Some((file, _)) = config_files(module) else { return Config::default() };
+    let Some(file) = config_file(module) else { return Config::default() };
     if let Ok(text) = std::fs::read_to_string(&file) {
         return Config::parse(&text);
     }

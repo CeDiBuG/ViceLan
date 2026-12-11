@@ -1,33 +1,49 @@
-//! `Multi/settings.ini`, next to the `.asi` (ViceHook's mods folder).
+//! `ViceLAN/settings.ini`, next to the `.asi` (ViceHook's mods folder).
+//!
+//! The in-game menu writes the session part of it (host or join, the address,
+//! the code, the name); the rest is read when the game starts.
 //!
 //! A plain `key=value` file; `#` and `;` start a comment, `[sections]` are
 //! accepted and ignored so the file reads like the other mods' settings.
 
+/// Which side of a session this game is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// It runs the server and opens the lobby the others join.
+    #[default]
+    Host,
+    /// It joins the lobby of another PC.
+    Join,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Host => "host",
+            Mode::Join => "join",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Run at all: the switch Kerosene's Addons page turns.  Off until the
-    /// player turns it on: a mod that dials out on its
-    /// own the first time it is installed does not.
+    /// In a session: set by the menu's Host and Join, cleared by Leave.  A game
+    /// that starts with it set goes back to the same session on its own.
     pub enabled: bool,
-    /// The relay to play on, `IP:port`: another PC's, or this game's own when
-    /// `lan_serve` is on.  Empty: no server, so nothing is dialled.
-    pub lan_host: String,
-    /// Run that relay inside this game, so friends on the LAN can join it.
-    pub lan_serve: bool,
-    /// The port the relay listens on.
-    pub lan_port: u16,
-    /// The product the nodes must accept.
-    pub game_id: String,
-    /// The private lobby's 6-character code; empty creates a lobby and shows
-    /// the code instead.
-    pub lobby_code: String,
-    /// Create a public lobby (listed for everyone, no code) instead of a
-    /// private one.  The Addons page sets this when it creates one.
-    pub lobby_public: bool,
-    /// A public lobby to join, by the id the lobby list shows, and the node
-    /// that hosts it.  Empty: none.
-    pub lobby_room: String,
-    pub lobby_node: String,
+    /// Host or join.
+    pub mode: Mode,
+    /// The port the server listens on when this game hosts.
+    pub port: u16,
+    /// The code of the lobby this game hosts.  Kept, so the others can come
+    /// back with the same code after the host restarts.  Empty: made up on
+    /// the first Host.
+    pub host_code: String,
+    /// The server to join, `IP:port`.
+    pub join_addr: String,
+    /// The lobby to join on it.
+    pub join_code: String,
+    /// The key that opens and closes the menu (a key name, see [`key_code`]).
+    pub menu_key: String,
     /// A name to show the other players; empty lets the node invent one.
     pub name: String,
     /// Room size asked for when we create the lobby.
@@ -68,7 +84,7 @@ pub struct Config {
     /// locomotion state forced as well.  `3`: the forced state alone.  `4`:
     /// the walk task alone, the ped put back only when it strays.  `5`: as
     /// `1`, without the velocity the placement is given.  `6`, `7`: as `1`,
-    /// with other cells in the walk task.  `8`: the follow order Kerosene's
+    /// with other cells in the walk task.  `8`: the follow order a trainer's
     /// bodyguards are given, after a hidden guide that goes ahead of the
     /// double, which is held on its path.  `9`: the same on its own legs, put
     /// back when it strays.  `10`: the double in the hidden guide's ped group,
@@ -80,7 +96,7 @@ pub struct Config {
     /// `14`, on one order at a sprint: its guide's distance sets its gait.
     /// `16`: as `15`, put into its run or sprint once as it sets off.
     pub gait: u8,
-    /// Whether a player off the ground (flying in Kerosene's noclip, on a
+    /// Whether a player off the ground (flying in a noclip, on a
     /// ladder, swimming) has its double placed where it is, frame by frame,
     /// instead of walked after it.
     pub in_air: bool,
@@ -97,14 +113,12 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             enabled: false,
-            lan_host: String::new(),
-            lan_serve: false,
-            lan_port: 7777,
-            game_id: "america".into(),
-            lobby_code: String::new(),
-            lobby_public: false,
-            lobby_room: String::new(),
-            lobby_node: String::new(),
+            mode: Mode::Host,
+            port: DEFAULT_PORT,
+            host_code: String::new(),
+            join_addr: String::new(),
+            join_code: String::new(),
+            menu_key: "f7".into(),
             name: String::new(),
             max_players: 8,
             sync_hz: 20,
@@ -125,6 +139,9 @@ impl Default for Config {
     }
 }
 
+/// The port a server listens on unless told otherwise.
+pub const DEFAULT_PORT: u16 = 7777;
+
 /// `IP:port` as typed: `http://` and any path are dropped, the port defaults
 /// to 7777, and anything with a space or a quote is not a host at all.
 pub fn clean_host(text: &str) -> String {
@@ -134,15 +151,34 @@ pub fn clean_host(text: &str) -> String {
     if t.is_empty() || t.chars().any(|c| !(c.is_ascii_alphanumeric() || ".-:_".contains(c))) {
         return String::new();
     }
-    if t.contains(':') { t.to_string() } else { format!("{t}:7777") }
+    if t.contains(':') { t.to_string() } else { format!("{t}:{DEFAULT_PORT}") }
+}
+
+/// A lobby code as typed: letters and digits, upper case, six of them; `None`
+/// when it is not one.
+pub fn clean_code(text: &str) -> Option<String> {
+    let code: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (code.len() == 6).then_some(code)
+}
+
+/// Names the lobby takes: 2 to 20 of `A-Z a-z 0-9 _ . -`.
+pub fn valid_name(name: &str) -> bool {
+    let len = name.chars().count();
+    (2..=20).contains(&len)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn on(value: &str) -> bool {
+    !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no" | "false" | "")
 }
 
 impl Config {
-    /// The relay's node list, when a relay is named.
-    pub fn relay_url(&self) -> Option<String> {
-        (!self.lan_host.is_empty()).then(|| format!("http://{}/nodes.json", self.lan_host))
-    }
-
     pub fn parse(text: &str) -> Config {
         let mut cfg = Config::default();
         for line in text.lines() {
@@ -154,30 +190,25 @@ impl Config {
             let key = key.trim().to_ascii_lowercase();
             let value = value.trim().trim_matches('"').trim();
             match key.as_str() {
-                "enabled" | "on" => {
-                    cfg.enabled = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                "enabled" | "on" => cfg.enabled = on(value),
+                "mode" => {
+                    cfg.mode = if value.eq_ignore_ascii_case("join") { Mode::Join } else { Mode::Host }
                 }
-                // An older file named the relay by its node list's URL.
-                "nodes_url" if cfg.lan_host.is_empty() => cfg.lan_host = clean_host(value),
-                "lan_host" => cfg.lan_host = clean_host(value),
-                "lan_serve" => {
-                    cfg.lan_serve = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no" | "")
-                }
-                "lan_port" => {
-                    if let Ok(n) = value.parse::<u16>() {
-                        if n >= 1024 {
-                            cfg.lan_port = n;
-                        }
+                "port" | "lan_port" => {
+                    if let Ok(n) = value.parse::<u16>()
+                        && n >= 1024
+                    {
+                        cfg.port = n;
                     }
                 }
-                "game_id" if !value.is_empty() => cfg.game_id = value.into(),
-                "lobby_code" | "lobby" => cfg.lobby_code = value.to_ascii_uppercase(),
-                "lobby_public" | "public_lobby" => {
-                    cfg.lobby_public =
-                        !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
-                }
-                "lobby_room" | "room_id" | "room" => cfg.lobby_room = value.into(),
-                "lobby_node" | "room_node" => cfg.lobby_node = value.into(),
+                "host_code" => cfg.host_code = clean_code(value).unwrap_or_default(),
+                "join_addr" => cfg.join_addr = clean_host(value),
+                "join_code" => cfg.join_code = clean_code(value).unwrap_or_default(),
+                "menu_key" => cfg.menu_key = value.to_ascii_lowercase(),
+                // The keys of the first LAN builds.
+                "lan_host" if !value.starts_with("127.0.0.1") => cfg.join_addr = clean_host(value),
+                "lobby_code" => cfg.join_code = clean_code(value).unwrap_or_default(),
+                "lan_serve" => cfg.mode = if on(value) { Mode::Host } else { Mode::Join },
                 "name" | "username" => cfg.name = value.chars().take(20).collect(),
                 "max_players" => {
                     if let Ok(n) = value.parse::<u32>() {
@@ -190,12 +221,12 @@ impl Config {
                     }
                 }
                 "ped_model" if !value.is_empty() => cfg.ped_model = value.into(),
-                "hud" => cfg.hud = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no"),
+                "hud" => cfg.hud = on(value),
                 "players_key" | "list_key" | "scoreboard_key" => {
                     cfg.players_key = value.to_ascii_lowercase()
                 }
                 "entities" | "sync_entities" => {
-                    cfg.entities = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                    cfg.entities = on(value)
                 }
                 "ent_radius" => {
                     if let Ok(n) = value.parse::<f32>() {
@@ -214,13 +245,13 @@ impl Config {
                 }
                 "local_population" | "own_city" => {
                     cfg.local_population =
-                        !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                        on(value)
                 }
                 "peds_walk" | "walk" => {
-                    cfg.peds_walk = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                    cfg.peds_walk = on(value)
                 }
                 "drivers" | "driver" => {
-                    cfg.drivers = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                    cfg.drivers = on(value)
                 }
                 "gait" | "puppet_gait" => {
                     if let Ok(n) = value.parse::<u8>() {
@@ -228,7 +259,7 @@ impl Config {
                     }
                 }
                 "in_air" | "aloft" => {
-                    cfg.in_air = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                    cfg.in_air = on(value)
                 }
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
@@ -252,40 +283,35 @@ impl Config {
     pub fn to_text(&self) -> String {
         let c = self;
         format!(
-            "# Kerosene Multi - settings.  Kerosene's Addons page edits the first\n\
-             # three of them live; the rest are read when the game starts.\n\
+            "# ViceLAN - settings.  The menu (F7 in game) writes the first part;\n\
+             # the rest is read when the game starts.\n\
              \n\
-             # Off until you turn it on: open Addons > Kerosene Multi.  0: nothing\n\
-             # is sent and no ped is drawn.\n\
+             # 1: in a session, which the game goes back to when it starts.  The\n\
+             # menu's Host and Join set it, Leave clears it.\n\
              enabled={}\n\
-             # The relay to play on: another PC's (IP:port), or this game's own\n\
-             # when lan_serve=1.  lan_serve=1 runs a relay in this game on\n\
-             # lan_port, for the others to join.\n\
-             lan_host={}\n\
-             lan_serve={}\n\
-             lan_port={}\n\
-             # The product the nodes must accept.\n\
-             game_id={}\n\
-             # A private lobby's 6-character code.  Leave it empty to create one:\n\
-             # the code is then shown on screen and in ViceHook.log.\n\
-             lobby_code={}\n\
-             # Create a public lobby (listed for everyone, no code) instead of\n\
-             # a private one.  Set by the Addons page.\n\
-             lobby_public={}\n\
-             # A public lobby to join, by the id the lobby list shows, and the\n\
-             # node that hosts it.  Empty: none.  Set by the Addons page.\n\
-             lobby_room={}\n\
-             lobby_node={}\n\
+             # host: this game runs the server and the lobby.  join: it joins\n\
+             # another PC's.\n\
+             mode={}\n\
+             # The port the server listens on when this game hosts (1024-65535).\n\
+             port={}\n\
+             # The code of the lobby this game hosts (6 letters or digits), kept\n\
+             # so the others come back with the same one.  Empty: made up.\n\
+             host_code={}\n\
+             # The server to join (IP:port) and the lobby code on it.\n\
+             join_addr={}\n\
+             join_code={}\n\
+             # The key that opens the menu: f1-f24, a letter, a digit, or 0x..\n\
+             menu_key={}\n\
              # Shown to the other players (2-20 characters, A-Z a-z 0-9 _ . -).\n\
-             # Empty: the node picks a name.\n\
+             # Empty: the server picks one.\n\
              name={}\n\
-             # Room size asked for when creating a lobby (1-64).\n\
+             # Most players in the lobby this game hosts (1-64).\n\
              max_players={}\n\
              # Position updates per second (1-30).\n\
              sync_hz={}\n\
              # The ped remote players are drawn with (a model name or a 0x key).\n\
              # The default is the protagonist, so a remote player looks like Jason\n\
-             # or Lucia; any name from Kerosene's ped list works too.\n\
+             # or Lucia; any name from a ped list works too.\n\
              ped_model={}\n\
              # The status line at the top of the screen (F8 hides/shows it).\n\
              hud={}\n\
@@ -320,7 +346,7 @@ impl Config {
              # strays.  5: as 1, without the push.  6: as 1, with the street\n\
              # walk's own task cells.  7: as 1, with the first patches' cells.\n\
              # 8: it follows a hidden guide that goes ahead of it, on the order\n\
-             # Kerosene's bodyguards follow you on, and is held on its path.\n\
+             # trainer bodyguards follow you on, and is held on its path.\n\
              # 9: the same on its own legs, put back when it strays.  10: it is\n\
              # in the hidden guide's ped group, on its own legs.  11: automatic:\n\
              # 1, or where the game refuses its walk order the first of 15, 13, 3,\n\
@@ -331,7 +357,7 @@ impl Config {
              # order at a sprint: its guide's distance sets its gait.  16: as\n\
              # 15, put into its run or sprint once as it sets off.\n\
              gait={}\n\
-             # A player off the ground (flying in Kerosene's noclip, on a\n\
+             # A player off the ground (flying in a noclip, on a\n\
              # ladder, swimming) has its double placed where it is on every\n\
              # frame, and back on its legs when it lands.  0: it is walked\n\
              # after in the air too, as before.\n\
@@ -340,20 +366,18 @@ impl Config {
              # movement orders on two doubles of the mod's own (and one on a\n\
              # pedestrian), then makes them walk, run and sprint in front of\n\
              # you while gaits 16, 15, 14 and 11 are tried in turn, and writes\n\
-             # what the engine makes of each to Multi\\legs-test.log.  2 adds\n\
+             # what the engine makes of each to ViceLAN\\legs-test.log.  2 adds\n\
              # gaits 12, 13, 3, 9, 0, 8, 10 and walk orders 1, 4, 5, 2, 6 after\n\
              # them.  Read when the game starts.\n\
              legs_test={}\n\
 ",
             if c.enabled { 1 } else { 0 },
-            c.lan_host,
-            if c.lan_serve { 1 } else { 0 },
-            c.lan_port,
-            c.game_id,
-            c.lobby_code,
-            if c.lobby_public { 1 } else { 0 },
-            c.lobby_room,
-            c.lobby_node,
+            c.mode.as_str(),
+            c.port,
+            c.host_code,
+            c.join_addr,
+            c.join_code,
+            c.menu_key,
             c.name,
             c.max_players,
             c.sync_hz,
@@ -435,53 +459,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lan_host_names_the_relay() {
-        let mut c = Config::parse("lan_host=192.168.1.20\nlan_serve=1\nlan_port=9000\n");
-        assert_eq!(c.lan_host, "192.168.1.20:7777");
-        assert!(c.lan_serve);
-        assert_eq!(c.lan_port, 9000);
-        assert_eq!(c.relay_url().as_deref(), Some("http://192.168.1.20:7777/nodes.json"));
-        c.lan_host.clear();
-        assert_eq!(c.relay_url(), None);
-        // An older file named the relay by its node list.
-        let old = Config::parse("nodes_url=http://10.0.0.9:7777/nodes.json\n");
-        assert_eq!(old.lan_host, "10.0.0.9:7777");
-        assert_eq!(clean_host("http://10.0.0.5:8000/nodes.json"), "10.0.0.5:8000");
+    fn the_session_is_read_and_written_back() {
+        let c = Config::parse("enabled=1\nmode=join\njoin_addr=192.168.1.20\njoin_code=abc-234\nport=9000\n");
+        assert!(c.enabled);
+        assert_eq!(c.mode, Mode::Join);
+        assert_eq!(c.join_addr, "192.168.1.20:7777");
+        assert_eq!(c.join_code, "ABC234");
+        assert_eq!(c.port, 9000);
+        assert_eq!(Config::parse(&c.to_text()), c);
+        assert_eq!(Config::parse("port=80\n").port, DEFAULT_PORT);
+        assert_eq!(Config::parse("host_code=abc\n").host_code, "");
+        assert_eq!(clean_host("http://10.0.0.5:8000/ws"), "10.0.0.5:8000");
         assert_eq!(clean_host("bad host"), "");
-        let back = Config::parse(&Config::parse("lan_host=10.0.0.5:8000\nlan_serve=1\n").to_text());
-        assert_eq!((back.lan_host.as_str(), back.lan_serve), ("10.0.0.5:8000", true));
+        assert_eq!(clean_code(" k7x-q2m "), Some("K7XQ2M".into()));
+        assert_eq!(clean_code("ABC"), None);
     }
 
     #[test]
-    fn the_defaults_are_the_game_and_no_server() {
+    fn the_first_lan_builds_files_still_read() {
+        let c = Config::parse("lan_host=10.0.0.9:7777\nlobby_code=xyz789\nlan_serve=0\nlan_port=9001\n");
+        assert_eq!((c.mode, c.join_addr.as_str(), c.join_code.as_str()), (Mode::Join, "10.0.0.9:7777", "XYZ789"));
+        assert_eq!(c.port, 9001);
+        // The host's own loopback address is not a server to join.
+        assert_eq!(Config::parse("lan_host=127.0.0.1:7777\n").join_addr, "");
+    }
+
+    #[test]
+    fn the_defaults_host_on_7777_and_stay_out() {
         let c = Config::default();
-        assert_eq!(c.game_id, "america");
-        assert!(c.lan_host.is_empty() && !c.lan_serve);
+        assert!(!c.enabled);
+        assert_eq!((c.mode, c.port, c.menu_key.as_str()), (Mode::Host, 7777, "f7"));
         assert_eq!(c.sync_hz, 20);
     }
 
     #[test]
     fn values_are_read_and_clamped() {
         let c = Config::parse(
-            "[multi]\ngame_id=america\nlobby_code=abc234\n\
-             max_players=999\nsync_hz=0\nped_model=0x6B13B6B43F959856\nhud=off\nname=VeryLongName0123456789\n\
-             lobby_public=1\nlobby_room=public::abc\nlobby_node=lan-1\n",
+            "[multi]\nmax_players=999\nsync_hz=0\nped_model=0x6B13B6B43F959856\nhud=off\nname=VeryLongName0123456789\n",
         );
-        assert_eq!(c.lobby_code, "ABC234");
         assert_eq!(c.max_players, 64);
         assert_eq!(c.sync_hz, 1);
         assert_eq!(c.ped_model, "0x6B13B6B43F959856");
         assert!(!c.hud);
         assert!(!c.enabled); // no line for it: off
         assert_eq!(c.name.chars().count(), 20);
-        assert!(c.lobby_public);
-        assert_eq!(c.lobby_room, "public::abc");
-        assert_eq!(c.lobby_node, "lan-1");
-        assert!(!Config::parse("lobby_public=off\n").lobby_public);
+        assert!(valid_name("moi") && !valid_name("m") && !valid_name("a b"));
     }
 
     #[test]
-    fn the_multiplayer_tab_can_turn_the_mod_off() {
+    fn a_session_can_be_switched_off() {
         assert!(!Config::parse("enabled=0\n").enabled);
         assert!(!Config::parse("enabled=off\n").enabled);
         assert!(Config::parse("enabled=1\n").enabled);
@@ -538,7 +564,7 @@ mod tests {
         assert_eq!(Config::parse("legs_test=1\n").legs_test, 1);
         assert_eq!(Config::parse("legs_test=7\n").legs_test, 2);
         assert_eq!(Config::parse("legs_test=0\n").legs_test, 0);
-        // What the Addons page writes back keeps both.
+        // What the menu writes back keeps both.
         let kept = Config::parse(&Config::parse("gait=4\nlegs_test=2\n").to_text());
         assert_eq!((kept.gait, kept.legs_test), (4, 2));
         assert_eq!(Config::parse("gait=walk\n").gait, 1);
@@ -567,15 +593,26 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_file_keeps_the_switch_the_name_and_the_public_room() {
+    fn a_saved_file_keeps_the_session_and_the_name() {
         let cfg = Config {
             enabled: true,
+            mode: Mode::Host,
+            host_code: "K7XQ2M".into(),
             name: "moi".into(),
-            lobby_public: true,
-            lobby_room: "public::x".into(),
-            lobby_node: "n1".into(),
             ..Config::default()
         };
         assert_eq!(Config::parse(&cfg.to_text()), cfg);
+    }
+
+    /// `settings.example.ini` is the file the mod writes on its first start.
+    /// `VICELAN_WRITE_EXAMPLE=1 cargo test` writes it again after a change.
+    #[test]
+    fn the_example_file_is_the_one_the_mod_writes() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/settings.example.ini");
+        if std::env::var_os("VICELAN_WRITE_EXAMPLE").is_some() {
+            std::fs::write(path, Config::default_text()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        assert_eq!(text, Config::default_text(), "run VICELAN_WRITE_EXAMPLE=1 cargo test");
     }
 }

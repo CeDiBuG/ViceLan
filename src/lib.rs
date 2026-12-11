@@ -1,28 +1,32 @@
-//! # Kerosene Multi
+//! # ViceLAN
 //!
-//! Multiplayer for America on ViceHook: every player runs this mod, is the only
-//! authority on their own ped, and a relay on the local network passes the
-//! state packets between the members of a lobby ([`relay`], run inside the game
-//! of the player who hosts, or as `lanrelay.exe`).
+//! Local-network multiplayer for America on ViceHook: every player runs this
+//! mod and is the only authority on their own ped; one of them hosts, and the
+//! server in their game ([`relay`]) passes the state packets between the
+//! members of the lobby.  The others join it by its address and code, from the
+//! mod's own menu ([`menu`], F7 in game).
 //!
 //! The crate is two halves that never block each other:
 //!
-//! * [`net`] runs on a thread of its own: node list, WebSocket, lobby, relay,
-//!   reconnection. It needs sockets and the system clock, nothing else.
-//! * [`game`] runs inside the game's script fiber (ViceHook), reads the local
-//!   player, draws the remote ones, and writes what it sees into [`share`].
+//! * [`net`] runs on a thread of its own: the WebSocket to the server, the
+//!   lobby, the relay loop, reconnection.  It needs sockets and the system
+//!   clock, nothing else.
+//! * `game` runs inside the game's script fiber (ViceHook), reads the local
+//!   player, draws the remote ones and the menu, and writes what it sees into
+//!   [`share`].
 //!
 //! [`netio`] and [`ws`] are the network plumbing (plain TCP plus a small
-//! WebSocket client), [`proto`] is the relay's protocol, [`config`] the
-//! `Multi/settings.ini` file, [`live`] the settings and status files the Addons
-//! page shares with the mod, [`entities`] the neighbourhood the host replicates,
-//! and [`model`] the game's model keys.
+//! WebSocket client), [`proto`] is the wire protocol, [`config`] the
+//! `ViceLAN/settings.ini` file, [`live`] its copy kept in step while the game
+//! runs, [`entities`] the neighbourhood the host replicates, and [`model`] the
+//! game's model keys.
 
 pub mod config;
 pub mod entities;
 pub mod glide;
 pub mod legs;
 pub mod live;
+pub mod menu;
 pub mod model;
 pub mod net;
 pub mod netio;
@@ -32,11 +36,11 @@ pub mod share;
 pub mod ws;
 
 #[cfg(windows)]
-mod addon;
-#[cfg(windows)]
 mod game;
+#[cfg(windows)]
+mod input;
 
-/// The version the nodes see in `hello`.
+/// This build, as the server is told in `hello`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(windows)]

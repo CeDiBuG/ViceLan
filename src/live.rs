@@ -1,36 +1,29 @@
-//! `Multi/settings.ini` and `Multi/status.ini`, next to the `.asi`.
+//! `ViceLAN/settings.ini`, next to the `.asi`.
 //!
-//! The settings are the mod's own: Kerosene's Addons page changes them while
-//! the game runs, and the file can be edited by hand, so
-//! it is re-read here rather than trusted once at startup, and a change bumps
-//! [`Live::version`] so a live session can drop and redial with it.
-//!
-//! The status file goes the other way: what the mod is doing, rewritten once a
-//! second for anything outside the game to read (state, node, code, players,
-//! ping, last event).
+//! The menu changes the settings while the game runs, and the file can be
+//! edited by hand too, so it is re-read here rather than trusted once at
+//! startup; a change bumps [`Live::version`] so a live session can drop and
+//! redial with it.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::Config;
-use crate::share::Status;
 
 pub struct Live {
     settings: PathBuf,
-    status: PathBuf,
     cfg: Mutex<Config>,
     text: Mutex<String>,
     version: AtomicU64,
 }
 
 impl Live {
-    /// `settings` and `status` may be empty: then the file is never read or
-    /// written and the settings stay what they were at startup.
-    pub fn new(settings: PathBuf, status: PathBuf, cfg: Config) -> Live {
+    /// `settings` may be empty: then the file is never read or written and the
+    /// settings stay what they were at startup.
+    pub fn new(settings: PathBuf, cfg: Config) -> Live {
         Live {
             settings,
-            status,
             cfg: Mutex::new(cfg),
             text: Mutex::new(String::new()),
             version: AtomicU64::new(0),
@@ -72,8 +65,7 @@ impl Live {
         true
     }
 
-    /// Writes the settings back: the page's own edits (the switch, a name)
-    /// and anything else it changed.  This copy is kept in step and the version
+    /// Writes the settings back: the menu's own edits (the session, a name).  This copy is kept in step and the version
     /// is left alone, so our own write is not mistaken for someone else's and
     /// does not drop the session by itself.
     pub fn save(&self, cfg: &Config) {
@@ -90,47 +82,6 @@ impl Live {
         let _ = std::fs::write(&self.settings, text);
     }
 
-    /// Writes what the mod is doing, for anything outside the game to read.
-    pub fn publish(&self, status: &Status, peers: usize) {
-        if self.status.as_os_str().is_empty() {
-            return;
-        }
-        let state = if !status.enabled {
-            "off"
-        } else if status.connected {
-            "connected"
-        } else if status.error.is_empty() {
-            "connecting"
-        } else {
-            "error"
-        };
-        let players = if status.connected { peers.max(1) } else { 0 };
-        let text = format!(
-            "# Kerosene Multi: what the mod is doing.  Rewritten once a second; Kerosene's\n\
-             # Multiplayer tab reads it and the mod itself never does.\n\
-             state={state}\n\
-             role={}\n\
-             node={}\n\
-             code={}\n\
-             players={players}\n\
-             ping={}\n\
-             note={}\n",
-            one_line(&status.role),
-            one_line(&status.node),
-            one_line(&status.code),
-            status.ping_ms,
-            one_line(&status.note),
-        );
-        let _ = std::fs::write(&self.status, text);
-    }
-}
-
-/// A value that stays on its line: the tab reads this file a line at a time.
-fn one_line(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-        .collect()
 }
 
 #[cfg(test)]
@@ -138,7 +89,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kerosene-multi-live-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vicelan-live-{}-{name}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
@@ -147,10 +98,10 @@ mod tests {
     fn a_changed_file_is_noticed_once() {
         let dir = temp("reload");
         let settings = dir.join("settings.ini");
-        std::fs::write(&settings, "enabled=1\nlobby_code=ABC234\n").unwrap();
-        let live = Live::new(settings.clone(), dir.join("status.ini"), Config::default());
+        std::fs::write(&settings, "enabled=1\njoin_code=ABC234\n").unwrap();
+        let live = Live::new(settings.clone(), Config::default());
         assert!(live.reload());
-        assert_eq!(live.config().lobby_code, "ABC234");
+        assert_eq!(live.config().join_code, "ABC234");
         let version = live.version();
         assert!(!live.reload()); // the same text is not a change
         assert_eq!(live.version(), version);
@@ -166,7 +117,7 @@ mod tests {
         let dir = temp("save");
         let settings = dir.join("settings.ini");
         std::fs::write(&settings, "enabled=0\n").unwrap();
-        let live = Live::new(settings.clone(), dir.join("status.ini"), Config::default());
+        let live = Live::new(settings.clone(), Config::default());
         assert!(live.reload());
         let version = live.version();
 
@@ -183,41 +134,9 @@ mod tests {
 
     #[test]
     fn no_file_is_no_change_and_no_write() {
-        let live = Live::new(PathBuf::new(), PathBuf::new(), Config::default());
+        let live = Live::new(PathBuf::new(), Config::default());
         assert!(!live.reload());
         assert_eq!(live.version(), 0);
-        live.publish(&Status::default(), 0);
-    }
-
-    #[test]
-    fn the_status_file_says_what_the_tab_shows() {
-        let dir = temp("publish");
-        let status = dir.join("status.ini");
-        let live = Live::new(dir.join("settings.ini"), status.clone(), Config::default());
-        let connected = Status {
-            enabled: true,
-            connected: true,
-            node: "LAN relay".into(),
-            code: "ABC234".into(),
-            role: "host".into(),
-            ping_ms: 48,
-            note: "Multi: lobby ABC234\nsecond line".into(),
-            ..Status::default()
-        };
-        live.publish(&connected, 2);
-        let text = std::fs::read_to_string(&status).unwrap();
-        assert!(text.contains("state=connected\n"));
-        assert!(text.contains("role=host\n"));
-        assert!(text.contains("node=LAN relay\n"));
-        assert!(text.contains("code=ABC234\n"));
-        assert!(text.contains("players=2\n"));
-        assert!(text.contains("ping=48\n"));
-        assert!(text.contains("note=Multi: lobby ABC234 second line\n"));
-
-        live.publish(&Status { enabled: false, ..Status::default() }, 0);
-        let text = std::fs::read_to_string(&status).unwrap();
-        assert!(text.contains("state=off\n"));
-        assert!(text.contains("players=0\n"));
-        assert!(text.contains("node=\n"));
+        live.save(&Config::default());
     }
 }

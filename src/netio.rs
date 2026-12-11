@@ -134,93 +134,6 @@ pub fn connect(url: &Url) -> Result<Stream, String> {
     Ok(Stream::Plain(tcp))
 }
 
-/// `GET url`, read to the end, body only. Handles `Content-Length` and chunked
-/// bodies; `Connection: close` keeps it to one round trip.
-pub fn http_get(url: &Url) -> Result<String, String> {
-    const MAX: usize = 4 << 20;
-    let mut stream = connect(url)?;
-    stream.set_read_timeout(Duration::from_secs(20)).map_err(|e| e.to_string())?;
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: kerosene-multi\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-        url.path,
-        url.authority()
-    );
-    stream.write_all(request.as_bytes()).map_err(|e| format!("GET {url:?}: {e}"))?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if raw.len() > MAX {
-                    return Err("the response is too large".into());
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(format!("reading the response: {e}")),
-        }
-    }
-
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("no HTTP headers in the response")?;
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let body = &raw[split + 4..];
-    let mut lines = head.lines();
-    let status = lines.next().unwrap_or_default();
-    if !status.contains(" 200") {
-        return Err(format!("HTTP said {status}"));
-    }
-    let mut chunked = false;
-    let mut length: Option<usize> = None;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else { continue };
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "transfer-encoding" if value.eq_ignore_ascii_case("chunked") => chunked = true,
-            "content-length" => length = value.parse().ok(),
-            _ => {}
-        }
-    }
-    let body = if chunked {
-        unchunk(body)?
-    } else if let Some(n) = length {
-        body[..n.min(body.len())].to_vec()
-    } else {
-        body.to_vec()
-    };
-    String::from_utf8(body).map_err(|e| format!("the response is not UTF-8: {e}"))
-}
-
-fn unchunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = body
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or("truncated chunked body")?;
-        let size_text = std::str::from_utf8(&body[..line_end]).map_err(|_| "bad chunk size")?;
-        let size_text = size_text.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| "bad chunk size")?;
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return Ok(out);
-        }
-        if body.len() < size {
-            return Err("truncated chunk".into());
-        }
-        out.extend_from_slice(&body[..size]);
-        body = &body[size..];
-        if body.starts_with(b"\r\n") {
-            body = &body[2..];
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,9 +167,5 @@ mod tests {
         assert!(connect(&Url::parse(&format!("http://localhost:{port}/")).unwrap()).is_ok());
     }
 
-    #[test]
-    fn chunks_are_put_back_together() {
-        let body = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
-        assert_eq!(unchunk(body).unwrap(), b"Wikipedia");
-    }
+
 }

@@ -1,28 +1,34 @@
-KEROSENE MULTI - LAN edition
-============================
+ViceLAN - LAN multiplayer for GTA VI on ViceHook
+================================================
 
-Play GTA VI co-op with friends on the same network. No Internet needed.
+Play together on the same network. No Internet, no account.
 
-1. Close the game. Run install.ps1 (right-click > Run with PowerShell), or copy
-   mods\Multi.asi and mods\Multi\ into your launcher's "mods" folder (next to
-   ViceHook.dll). For a launcher that is not at %LOCALAPPDATA%\victory:
-       .\install.ps1 -Mods "D:\path\to\launcher\mods"
+1. Install on every PC (the game closed). In PowerShell, in this folder:
+     .\install.ps1
+   That copies mods\ViceLAN.asi into %LOCALAPPDATA%\victory\mods (next to
+   ViceHook.dll). For a launcher somewhere else:
+     .\install.ps1 -Mods "D:\path\to\launcher\mods"
 
 2. Start the game with the same version of this mod on every PC.
 
-3. On the PC that hosts (Kerosene menu > Addons > Kerosene Multi > Multiplayer):
-     - turn "On" on
-     - turn "Host a LAN server on this PC" on; note "Your address"
-     - "Create a private lobby" -> a 6-character code.
+3. On the PC that hosts: press F7, tab HOST
+     - "HOST A GAME"
+     - the menu shows the address and the code to give the others
+       ("COPY ADDRESS AND CODE" puts them on the clipboard)
    Windows may ask to let the game through its firewall: allow it on Private
    networks.
 
-4. On the other PCs (same page):
-     - turn "On" on
-     - "Join a LAN server" = the host's address (e.g. 192.168.1.20)
-     - "Join with a code" = the host's code.
+4. On the other PCs: press F7, tab JOIN (Q/E change tabs)
+     - "Host address" = the host's address (e.g. 192.168.1.20)
+     - "Lobby code"   = the host's code
+     - "JOIN"
 
-No game on the host PC? Run lanrelay.exe there instead, and use the address it prints.
+Menu keys: arrows move, Enter picks or types, Esc closes, Ctrl+V pastes.
+F8 hides the status line; hold Alt for the player list.
 
-If a PC lags: in Multi\settings.ini lower ent_max (default 8), or set entities=0.
+No game on the PC that should host? Run ViceLAN-Server.exe there: it prints the
+address and a code, and every player joins it from the JOIN tab.
+
+If a PC lags: F7 > OPTIONS, lower "Peds and cars shared", or turn
+"Share the host's street" off.
 See README.md for everything else.

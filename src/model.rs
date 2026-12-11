@@ -1,7 +1,7 @@
-//! Model keys, exactly as the game and Kerosene compute them.
+//! Model keys, exactly as the game computes them.
 //!
 //! A model name becomes a 64-bit key: the low half of MurmurHash3_x64_128 of
-//! the lower-case name, seed 0. Checked in Kerosene against all 327 keys of the
+//! the lower-case name, seed 0. Checked against all 327 keys of the
 //! game's vehicle table and against `player_story000_00` = `0x6B13B6B43F959856`,
 //! so the same function here gives the same keys for peds.
 
@@ -100,7 +100,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_player_key_is_the_one_kerosene_checked() {
+    fn the_player_key_is_the_one_known_one() {
         assert_eq!(key("player_story000_00"), 0x6B13_B6B4_3F95_9856);
     }
 

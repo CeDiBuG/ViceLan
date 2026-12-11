@@ -1,213 +1,118 @@
-//! The connection: node list, lobby, and the relay loop.
+//! The connection: one WebSocket to the server, the lobby, and the relay loop.
 //!
 //! One thread owns the socket and does everything blocking; the script fiber
-//! only reads and writes the [`Shared`] state. A disconnect is never fatal:
+//! only reads and writes the [`Shared`] state.  A disconnect is never fatal:
 //! the loop backs off and dials again.
+//!
+//! A session is one of two things, both picked in the menu:
+//!
+//! * **host**: this game runs the server ([`crate::relay`]) on its port and
+//!   opens the lobby under its code, then plays in it like everybody else;
+//! * **join**: this game dials another PC's server and enters the lobby by
+//!   its code.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, Mode};
 use crate::entities::Seen;
 use crate::live::Live;
-use crate::netio::{self, Url};
-use crate::proto::{self, Gun, Lobby, LobbiesResponse, Message, Node, NodesResponse, Shot, State};
-use crate::share::{Command, Peer, Room, Shared};
+use crate::netio::Url;
+use crate::proto::{self, Gun, Message, Shot, State};
+use crate::share::{Command, Peer, Shared};
 use crate::ws::{Event, Ws};
 
 /// Where the net thread writes what happened.
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// What a session returns when the settings file changed under it: not a
+/// What a session returns when it has to give way to another one: not a
 /// failure, and no line to log as one.
 const CHANGED: &str = "settings changed";
 
 /// The role of the player whose lobby it is.
 const HOST: &str = "host";
 
-/// What the Addons page chose, on top of the settings file.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-enum Target {
-    /// Whatever `settings.ini` says: a code to join, a room, or create one.
-    #[default]
-    Auto,
-    /// Create our own lobby: public (listed, no code) or private (with one).
-    Create { public: bool },
-    /// Join a private lobby by its 6-character code.
-    JoinCode(String),
-    /// Join a listed lobby by its id, on the node that hosts it.
-    JoinRoom { id: String, node: String },
-    /// Stay out of every lobby.
-    Idle,
-}
+/// The product this mod is, as it introduces itself to the server.
+const GAME_ID: &str = "america";
 
-/// The menu's wishes, kept across sessions: a rename drops the socket and
-/// dials the same lobby again, so what was asked has to outlive the session.
-#[derive(Debug, Default)]
-struct Want {
-    enabled: Option<bool>,
-    name: Option<String>,
-    target: Option<Target>,
-    /// The target is a rejoin after a rename: a lobby that is gone stops it
-    /// instead of (re)creating one.
-    rejoin: bool,
-    /// Stop dialling until the page says otherwise.
-    idle: bool,
-}
-
-impl Want {
-    /// The settings, with what the page changed on top.
-    fn effective(&self, cfg: &Config) -> Config {
-        let mut cfg = cfg.clone();
-        if let Some(on) = self.enabled {
-            cfg.enabled = on;
+/// One menu action, written into the settings: the session loop reads them
+/// back and the file remembers them for the next start.
+fn apply(command: Command, shared: &Shared, live: &Live, log: &Log) {
+    let mut cfg = live.config();
+    match command {
+        Command::Host { port, max_players, code } => {
+            cfg.mode = Mode::Host;
+            cfg.port = if port >= 1024 { port } else { crate::config::DEFAULT_PORT };
+            cfg.max_players = max_players.clamp(1, 64);
+            if let Some(code) = crate::config::clean_code(&code) {
+                cfg.host_code = code;
+            }
+            if cfg.host_code.is_empty() {
+                cfg.host_code = crate::relay::make_code();
+            }
+            cfg.enabled = true;
+            (log)(&format!("vicelan: hosting lobby {} on port {}", cfg.host_code, cfg.port));
         }
-        if let Some(name) = &self.name {
-            cfg.name = name.clone();
+        Command::Join { addr, code } => {
+            cfg.mode = Mode::Join;
+            cfg.join_addr = crate::config::clean_host(&addr);
+            cfg.join_code = crate::config::clean_code(&code).unwrap_or_default();
+            cfg.enabled = true;
+            (log)(&format!("vicelan: joining {} on {}", cfg.join_code, cfg.join_addr));
         }
-        cfg
+        Command::Leave => {
+            cfg.enabled = false;
+            (log)("vicelan: left the lobby");
+        }
+        Command::Name(name) => {
+            (log)(&format!("vicelan: playing as {}", if name.is_empty() { "(server's pick)" } else { &name }));
+            cfg.name = name;
+        }
     }
+    live.save(&cfg);
+    shared.bump_epoch();
+}
 
-    /// One menu action.  Every change of lobby drops the session by bumping
-    /// the shared epoch; the relay loop is what notices.
-    fn apply(&mut self, command: Command, shared: &Shared, live: &Live, log: &Log) {
-        match command {
-            Command::Enabled(on) => {
-                self.enabled = Some(on);
-                let mut cfg = live.config();
-                cfg.enabled = on;
-                live.save(&cfg);
-                shared.bump_epoch();
-                (log)(&format!("multi: {}", if on { "switched on" } else { "switched off" }));
-            }
-            Command::Name(name) => {
-                // Play under the new name, in the lobby we are in: a private
-                // lobby is rejoined by its code, a public one by its id.
-                let status = shared.status();
-                self.name = Some(name.clone());
-                // In a lobby: rejoin that one.  Out of every lobby: stay out,
-                // renaming is not a reason to create one nobody asked for.
-                self.target = if !status.code.is_empty() {
-                    Some(Target::JoinCode(status.code.clone()))
-                } else if !status.room.is_empty() {
-                    Some(Target::JoinRoom { id: status.room.clone(), node: status.node_id.clone() })
-                } else if self.idle {
-                    Some(Target::Idle)
-                } else {
-                    None
-                };
-                self.rejoin = self.target.is_some();
-                self.idle = false;
-                let mut cfg = live.config();
-                cfg.name = name.clone();
-                live.save(&cfg);
-                shared.bump_epoch();
-                (log)(&format!("multi: renaming to {name}; rejoining the lobby"));
-            }
-            Command::Create { public } => {
-                self.target = Some(Target::Create { public });
-                self.rejoin = false;
-                self.idle = false;
-                shared.bump_epoch();
-                (log)(&format!(
-                    "multi: creating a {} lobby",
-                    if public { "public" } else { "private" }
-                ));
-            }
-            Command::JoinCode(code) => {
-                self.target = Some(Target::JoinCode(code));
-                self.rejoin = false;
-                self.idle = false;
-                shared.bump_epoch();
-            }
-            Command::JoinRoom { id, node } => {
-                self.target = Some(Target::JoinRoom { id, node });
-                self.rejoin = false;
-                self.idle = false;
-                shared.bump_epoch();
-            }
-            Command::Leave => {
-                self.target = Some(Target::Idle);
-                self.rejoin = false;
-                self.idle = true;
-                shared.bump_epoch();
-            }
-            Command::Refresh => shared.ask_lobbies(),
-            Command::LanHost(host) => {
-                let host = crate::config::clean_host(&host);
-                let mut cfg = live.config();
-                cfg.lan_host = host.clone();
-                live.save(&cfg);
-                shared.bump_epoch();
-                (log)(&if host.is_empty() {
-                    "multi: no LAN server set".to_string()
-                } else {
-                    format!("multi: using the LAN relay at {host}")
-                });
-            }
-            Command::LanServe(on) => {
-                let mut cfg = live.config();
-                cfg.lan_serve = on;
-                // Serving here and playing here: this game joins its own relay.
-                if on && cfg.lan_host.is_empty() {
-                    cfg.lan_host = format!("127.0.0.1:{}", cfg.lan_port);
-                }
-                if !on && cfg.lan_host.starts_with("127.0.0.1:") {
-                    cfg.lan_host.clear();
-                }
-                live.save(&cfg);
-                shared.bump_epoch();
-                (log)(&format!("multi: LAN server {}", if on { "on" } else { "off" }));
-            }
-        }
+/// The server this session dials: this game's own when it hosts.
+pub fn server_of(cfg: &Config) -> Result<String, String> {
+    match cfg.mode {
+        Mode::Host => Ok(format!("127.0.0.1:{}", cfg.port)),
+        Mode::Join if cfg.join_addr.is_empty() => Err("no server address: F7 > Join".into()),
+        Mode::Join if cfg.join_code.is_empty() => Err("no lobby code: F7 > Join".into()),
+        Mode::Join => Ok(cfg.join_addr.clone()),
     }
 }
 
 /// Connects, relays, and reconnects, for the life of the process.  The settings
-/// are read again every round, so Kerosene's Multiplayer tab can switch the mod
-/// off (nothing dialled, nothing drawn) or change the lobby under it; the
-/// Addons page queues its wishes in [`Shared`] and they win over the file.
+/// are read again every round, so the menu (or a hand edit of the file) can end
+/// the session or move it elsewhere.
 pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
-    let listed = Arc::clone(&shared);
-    let listing_live = Arc::clone(&live);
-    let listing_log = Arc::clone(&log);
-    let _ = std::thread::Builder::new()
-        .name("multi-lobbies".into())
-        .spawn(move || listing(listed, listing_live, listing_log));
-
     let served = Arc::clone(&shared);
     let serving_live = Arc::clone(&live);
     let serving_log = Arc::clone(&log);
     let _ = std::thread::Builder::new()
-        .name("multi-lan".into())
+        .name("vicelan-server".into())
         .spawn(move || lan_server(served, serving_live, serving_log));
 
-    let mut want = Want::default();
     let mut backoff = 2u64;
     loop {
         for command in shared.take_commands() {
-            want.apply(command, &shared, &live, &log);
+            apply(command, &shared, &live, &log);
         }
-        let cfg = want.effective(&live.config());
-        if !cfg.enabled || want.idle {
+        let cfg = live.config();
+        if !cfg.enabled {
             shared.update(|s| {
-                s.enabled = cfg.enabled;
+                s.enabled = false;
                 s.connected = false;
                 s.players.clear();
                 s.role.clear();
-                // Nothing of the lobby we just left stays behind: a stale code
-                // would make the next rename look like a rejoin of it.
                 s.code.clear();
-                s.room.clear();
                 s.lobby.clear();
                 s.error.clear();
-                s.note = if cfg.enabled {
-                    "Multi: out of the lobby (Addons > Kerosene Multi)".into()
-                } else {
-                    "Multi: off (Addons > Kerosene Multi)".into()
-                };
+                s.server.clear();
+                s.note = "ViceLAN: not in a lobby (F7)".into();
             });
             shared.clear_peers();
             shared.set_world(None);
@@ -218,41 +123,28 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         }
         shared.update(|s| s.enabled = true);
         let started = Instant::now();
-        let target = want.target.clone().unwrap_or_default();
         let epoch = shared.epoch();
-        if let Err(why) = session(&shared, &cfg, &target, &mut want, &live, &log, epoch) {
-            if why == CHANGED {
-                // The menu asked for another lobby (or the settings file
-                // changed under us): drop this session and dial the next one
-                // straight away, with no backoff and no wait in between.
+        match session(&shared, &cfg, &live, &log, epoch) {
+            Err(why) if why == CHANGED => {
+                // The menu asked for something else: dial it straight away.
                 backoff = 2;
                 shared.update(|s| s.connected = false);
                 continue;
-            } else {
-                (log)(&format!("multi: {why}"));
+            }
+            Err(why) => {
+                (log)(&format!("vicelan: {why}"));
                 shared.update(|s| {
                     s.connected = false;
                     s.error = why.clone();
                     s.players.clear();
                     s.role.clear();
-                    s.note = format!("Multi: {why}");
+                    s.note = format!("ViceLAN: {why}");
                 });
                 shared.clear_peers();
                 shared.set_world(None);
                 shared.clear_remotes();
-                // A rename keeps its lobby or stops: it never creates one in
-                // its place, which is what the player asked not to happen.
-                if want.rejoin && lobbies_gone(&why) {
-                    want.rejoin = false;
-                    want.idle = true;
-                    shared.update(|s| {
-                        s.error = "the lobby is gone; pick one from the lobby list".into();
-                        s.note = "Multi: the lobby is gone".into();
-                    });
-                }
             }
-        } else {
-            want.rejoin = false;
+            Ok(()) => {}
         }
         // A session that lasted is not a failure loop: start the wait over.
         if started.elapsed() > Duration::from_secs(30) {
@@ -260,24 +152,28 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         }
         let jitter = Duration::from_millis(u64::from((started.elapsed().subsec_nanos()) % 1000));
         let wait = Duration::from_secs(backoff) + jitter;
-        (log)(&format!("multi: retrying in {} s", wait.as_secs()));
+        (log)(&format!("vicelan: retrying in {} s", wait.as_secs()));
         shared.update(|s| s.connected = false);
-        std::thread::sleep(wait);
+        // The wait ends early when the menu asks for something.
+        let until = Instant::now() + wait;
+        while Instant::now() < until && shared.epoch() == epoch {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         backoff = (backoff * 2).min(30);
     }
 }
 
-/// Keeps the LAN relay in this game running while `lan_serve` says so, on the
-/// port `lan_port` names, and stops it when that changes.
+/// Keeps the server in this game running while this game hosts, on the port
+/// the settings name, and stops it when that changes.
 fn lan_server(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut running: Option<(u16, Arc<AtomicBool>)> = None;
     loop {
         let cfg = live.config();
-        let wanted = cfg.lan_serve.then_some(cfg.lan_port);
+        let wanted = (cfg.enabled && cfg.mode == Mode::Host).then_some(cfg.port);
         if let Some((port, stop)) = &running {
-            // A relay that could not start stays stopped until the switch or the
-            // port changes, rather than being retried twice a second.
+            // A server that could not start stays stopped until the session or
+            // the port changes, rather than being retried twice a second.
             if wanted != Some(*port) {
                 stop.store(true, Ordering::Relaxed);
                 running = None;
@@ -290,7 +186,7 @@ fn lan_server(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
             let stop = Arc::new(AtomicBool::new(false));
             let (flag, line_log) = (Arc::clone(&stop), Arc::clone(&log));
             let failed = Arc::clone(&shared);
-            let spawned = std::thread::Builder::new().name("lan-relay".into()).spawn(move || {
+            let spawned = std::thread::Builder::new().name("vicelan-listen".into()).spawn(move || {
                 let relay_log: crate::relay::Log = Arc::new(move |line: &str| (line_log)(line));
                 if let Err(why) = crate::relay::serve(port, Arc::clone(&flag), relay_log) {
                     failed.update(|s| {
@@ -312,175 +208,81 @@ fn lan_server(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         if wanted.is_none() {
             shared.update(|s| s.lan_error.clear());
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
-/// The node list the LAN relay publishes.
-pub fn fetch_nodes(url: &str) -> Result<Vec<Node>, String> {
-    let url = Url::parse(url)?;
-    let text = netio::http_get(&url).map_err(|e| format!("the node list: {e}"))?;
-    let parsed: NodesResponse =
-        serde_json::from_str(&text).map_err(|e| format!("the node list is not JSON: {e}"))?;
-    if !parsed.success {
-        return Err("the node list says it failed".into());
-    }
-    let data = parsed.data.ok_or("the node list is empty")?;
-    if data.nodes.is_empty() {
-        return Err("no node is published".into());
-    }
-    Ok(data.nodes)
-}
-
-/// The nodes worth dialling, quietest first.  A LAN relay publishes one.
-pub fn pick_all<'a>(nodes: &'a [Node], _cfg: &Config) -> Result<Vec<&'a Node>, String> {
-    let mut ordered: Vec<&Node> = nodes.iter().collect();
-    if ordered.is_empty() {
-        return Err("the relay lists no node".into());
-    }
-    ordered.sort_by_key(|n| (n.current_players, n.id.clone()));
-    Ok(ordered)
-}
-
-/// The node to use first, out of [`pick_all`].
-pub fn pick<'a>(nodes: &'a [Node], cfg: &Config) -> Result<&'a Node, String> {
-    let ordered = pick_all(nodes, cfg)?;
-    Ok(ordered.into_iter().next().expect("pick_all offers at least one node"))
-}
-
-fn session(
-    shared: &Shared,
-    cfg: &Config,
-    target: &Target,
-    want: &mut Want,
-    live: &Live,
-    log: &Log,
-    epoch: u64,
-) -> Result<(), String> {
-    let Some(nodes_url) = cfg.relay_url() else {
-        return Err("no LAN server: Addons > Kerosene Multi > Multiplayer > Join a LAN server".into());
-    };
-    let nodes = fetch_nodes(&nodes_url)?;
+fn session(shared: &Shared, cfg: &Config, live: &Live, log: &Log, epoch: u64) -> Result<(), String> {
+    let server = server_of(cfg)?;
+    shared.update(|s| {
+        s.server = server.clone();
+        s.error.clear();
+    });
     let version = live.version();
-    let mut order = pick_all(&nodes, cfg)?;
-    // A public lobby lives on the node the list named: try that one first.
-    if let Target::JoinRoom { node, .. } = target {
-        order.sort_by_key(|n| u8::from(n.id != *node));
-    }
-    let creates = matches!(target, Target::Create { .. })
-        || (matches!(target, Target::Auto) && cfg.lobby_room.is_empty() && cfg.lobby_code.is_empty());
-    let code = match target {
-        Target::JoinCode(code) => Some(code.clone()),
-        Target::Auto if cfg.lobby_room.is_empty() => Some(cfg.lobby_code.clone()).filter(|c| !c.is_empty()),
-        _ => None,
-    };
+    // Our own server may be a moment from listening: give it that moment.
+    let tries = if cfg.mode == Mode::Host { 8 } else { 1 };
+    let url = Url::parse(&format!("ws://{server}/ws"))?;
+    let mut ws = None;
     let mut failure = String::new();
-    for node in order {
-        match attach(shared, cfg, log, node, target, epoch) {
-            Ok(mut joined) => {
-                want.rejoin = false;
-                return relay(shared, cfg, live, log, &mut joined, version, epoch);
+    for _ in 0..tries {
+        match Ws::connect(&url) {
+            Ok(socket) => {
+                ws = Some(socket);
+                break;
             }
-            Err(why) => {
-                (log)(&format!("multi: {why}"));
-                failure = why;
-                // A lobby exists on the one node it was made on: another node
-                // not knowing it is not a dead end, only a miss.  Creating one
-                // has nothing to look for anywhere else.
-                if creates {
-                    break;
-                }
-            }
+            Err(why) => failure = why,
         }
+        if epoch != shared.epoch() {
+            return Err(CHANGED.into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
-    match code {
-        Some(code) => Err(format!("no node knows lobby {code} ({failure})")),
-        None => Err(failure),
+    let Some(mut ws) = ws else {
+        let busy = shared.status().lan_error;
+        return Err(if cfg.mode == Mode::Host && !busy.is_empty() {
+            busy
+        } else {
+            format!("no server at {server} ({failure})")
+        });
+    };
+    ws.send_text(&proto::envelope(
+        "hello",
+        json!({
+            "version": proto::PROTOCOL,
+            "build": crate::VERSION,
+            "game_id": GAME_ID,
+        }),
+    ))?;
+    wait_for(&mut ws, "hello_ack", Duration::from_secs(10))?;
+    if epoch != shared.epoch() {
+        return Err(CHANGED.into());
     }
+    let mut joined = enter_lobby(ws, cfg).map_err(|why| {
+        if why.starts_with("lobby_not_found") {
+            format!("no lobby {} on {server}", cfg.join_code)
+        } else {
+            why
+        }
+    })?;
+    (log)(&format!(
+        "vicelan: {} of lobby {} on {server} ({} players)",
+        joined.role,
+        joined.code,
+        joined.players.len().max(1)
+    ));
+    relay(shared, cfg, live, log, &mut joined, version, epoch)
 }
 
-/// One node's socket, said hello to and in the lobby.
+/// The socket, in the lobby.
 struct Joined {
     ws: Ws,
     lobby: String,
     code: String,
     players: Vec<String>,
     me: String,
-    /// `"host"` when we created the lobby, `"client"` when we joined one:
-    /// the host's game owns the world the others copy.
+    /// `"host"` when we opened the lobby, `"client"` when we joined one: the
+    /// host's game owns the world the others copy.
     role: String,
-    /// The public lobby's id, when this is one; empty for a private lobby.
-    room: String,
-    /// The node's id, which a public lobby is rejoined by.
-    node_id: String,
-    /// The name we are in the lobby under.
-    name: String,
-}
-
-/// Dials one node, says who we are, and enters (or creates) the lobby.
-fn attach(
-    shared: &Shared,
-    cfg: &Config,
-    log: &Log,
-    node: &Node,
-    target: &Target,
-    epoch: u64,
-) -> Result<Joined, String> {
-    let name = if node.name.is_empty() { node.id.clone() } else { node.name.clone() };
-    (log)(&format!("multi: node {name} ({})", node.id));
-    shared.update(|s| {
-        s.node = name.clone();
-        s.node_id = node.id.clone();
-        s.error.clear();
-    });
-
-    let mut ws = Ws::connect(&Url::parse(&node.ws_url())?)?;
-    ws.send_text(&proto::envelope(
-        "hello",
-        json!({
-            "version": proto::PROTOCOL,
-            "build": crate::VERSION,
-            "game_id": cfg.game_id,
-            "client_kind": "modded",
-            "modded_client": true,
-        }),
-    ))?;
-    let ack = wait_for(&mut ws, "hello_ack", Duration::from_secs(10))?;
-    let answered = ack.text("node_id");
-    if !answered.is_empty() && answered != node.id {
-        return Err(format!("the node answered as {answered}, not {}", node.id));
-    }
-
-    // The menu changed its mind while we were shaking hands: drop this one.
-    if epoch != shared.epoch() {
-        return Err(CHANGED.into());
-    }
-    let entered = enter_lobby(&mut ws, cfg, target)?;
-    let role = if entered.created { "host" } else { "client" };
-    if !entered.code.is_empty() {
-        (log)(&format!(
-            "multi: {role} of lobby {} ({} players)",
-            entered.code,
-            entered.players.len().max(1)
-        ));
-    } else {
-        (log)(&format!(
-            "multi: {role} of {} ({} players)",
-            entered.lobby,
-            entered.players.len().max(1)
-        ));
-    }
-    Ok(Joined {
-        ws,
-        lobby: entered.lobby,
-        code: entered.code,
-        players: entered.players,
-        me: entered.me,
-        role: role.into(),
-        room: entered.room,
-        node_id: node.id.clone(),
-        name: entered.name,
-    })
 }
 
 /// Our state out, theirs in, until the socket dies or the settings change.
@@ -493,29 +295,19 @@ fn relay(
     version: u64,
     epoch: u64,
 ) -> Result<(), String> {
-    let Joined { ws, lobby, code, players, me, role, room, node_id, name } = joined;
+    let Joined { ws, lobby, code, players, me, role } = joined;
     let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
-    let (room, node_id, name) = (room.as_str(), node_id.as_str(), name.as_str());
     shared.update(|s| {
         s.connected = true;
         s.lobby = lobby_id.to_string();
         s.code = code.to_string();
-        s.room = room.to_string();
-        s.node_id = node_id.to_string();
-        s.name = name.to_string();
+        s.name = me.to_string();
         s.players = players.clone();
         s.role = role.to_string();
         s.error.clear();
-        s.note = if !code.is_empty() {
-            format!("Multi: lobby {code}")
-        } else if !room.is_empty() {
-            "Multi: public lobby".to_string()
-        } else {
-            "Multi: connected".to_string()
-        };
+        s.note = format!("ViceLAN: lobby {code}");
         s.since = Some(Instant::now());
     });
-
     let period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
     let ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
     let mut next_state = Instant::now();
@@ -589,7 +381,7 @@ fn relay(
         }
         if let Some(event) = ws.next(Duration::from_millis(10))? {
             match event {
-                Event::Closed => return Err("the node closed the connection".into()),
+                Event::Closed => return Err("the server closed the connection".into()),
                 Event::Text(text) => {
                     let changed = handle(shared, &text, players, &mut ping_ms, log)?;
                     if changed {
@@ -605,167 +397,34 @@ fn relay(
     }
 }
 
-/// What a node answered to `create_lobby` or `join`.
-struct Entered {
-    lobby: String,
-    code: String,
-    /// A public lobby's id, which is how it is rejoined.
-    room: String,
-    players: Vec<String>,
-    me: String,
-    created: bool,
-    /// The name the lobby lists us under (the node may have made one up).
-    name: String,
-}
-
-/// Joins the lobby the target names, or creates one, and says what the node
+/// Opens the lobby (host) or enters it (join), and says what the server
 /// answered.
-fn enter_lobby(ws: &mut Ws, cfg: &Config, target: &Target) -> Result<Entered, String> {
-    let mut payload = json!({
-        "game_id": cfg.game_id,
-        "max_players": cfg.max_players,
-    });
+fn enter_lobby(mut ws: Ws, cfg: &Config) -> Result<Joined, String> {
+    let mut payload = json!({ "game_id": GAME_ID, "max_players": cfg.max_players });
     if !cfg.name.is_empty() {
         payload["username"] = Value::String(cfg.name.clone());
     }
-
-    match target {
-        Target::Idle => Err(CHANGED.into()),
-        Target::JoinCode(code) => {
-            payload["code"] = Value::String(code.clone());
-            join_lobby(ws, payload, code)
+    let (op, answer, role) = match cfg.mode {
+        Mode::Host => {
+            // The host names its code: after a restart, the others come back
+            // to the same lobby with the code they already have.
+            payload["code"] = Value::String(cfg.host_code.clone());
+            ("create_lobby", "lobby_created", HOST)
         }
-        Target::JoinRoom { id, .. } => {
-            payload["room_id"] = Value::String(id.clone());
-            join_lobby(ws, payload, "")
+        Mode::Join => {
+            payload["code"] = Value::String(cfg.join_code.clone());
+            ("join", "lobby_info", "client")
         }
-        Target::Create { public } => create_lobby(ws, payload, *public),
-        // The settings file decides: a room to rejoin, a code to join, or a
-        // lobby of ours to create.
-        Target::Auto => {
-            if !cfg.lobby_room.is_empty() {
-                payload["room_id"] = Value::String(cfg.lobby_room.clone());
-                join_lobby(ws, payload, "")
-            } else if !cfg.lobby_code.is_empty() {
-                payload["code"] = Value::String(cfg.lobby_code.clone());
-                join_lobby(ws, payload, &cfg.lobby_code)
-            } else {
-                create_lobby(ws, payload, cfg.lobby_public)
-            }
-        }
-    }
-}
-
-fn create_lobby(ws: &mut Ws, mut payload: Value, public: bool) -> Result<Entered, String> {
-    // `public` is what makes the relay list it; without it the node makes a
-    // private lobby and hands back a 6-character code.
-    if public {
-        payload["public"] = Value::Bool(true);
-    }
-    ws.send_text(&proto::envelope("create_lobby", payload))?;
-    let created = wait_for(ws, "lobby_created", Duration::from_secs(10))?;
-    let lobby = created.text("lobby_id");
-    if lobby.is_empty() {
-        return Err("the node created no lobby".into());
-    }
-    let entered = answered(&created.payload, lobby, created.text("code"), true);
-    Ok(entered)
-}
-
-fn join_lobby(ws: &mut Ws, payload: Value, code: &str) -> Result<Entered, String> {
-    ws.send_text(&proto::envelope("join", payload))?;
-    let info = wait_for(ws, "lobby_info", Duration::from_secs(10))?;
-    let lobby = info.text("lobby_id");
-    if lobby.is_empty() {
-        return Err("the node joined us to no lobby".into());
-    }
-    let echoed = info.text("code");
-    let code = if echoed.is_empty() { code.to_string() } else { echoed };
-    Ok(answered(&info.payload, lobby, code, false))
-}
-
-fn answered(payload: &Value, lobby: String, code: String, created: bool) -> Entered {
-    let (players, me) = lobby_people(payload);
-    // A public lobby carries no code: its own id is what brings us back to it.
-    let room = if code.is_empty() && lobby.starts_with("public::") {
-        lobby.clone()
-    } else {
-        String::new()
     };
-    Entered { lobby, code, room, players, me: me.clone(), created, name: me }
-}
-
-// ---- The public lobby list ------------------------------------------------
-//
-// The relay publishes it: `GET <relay>/v1/online/lobbies?game_id=…`.  A
-// private lobby is never in it; a `"public": true` one is, and is joined by its
-// `lobby_id` on the node the list names.
-
-/// The list's URL, taken from the node list's URL (same host, no file name).
-pub fn lobbies_url(nodes_url: &str, game_id: &str) -> String {
-    let base = nodes_url
-        .strip_suffix("/nodes.json")
-        .unwrap_or_else(|| nodes_url.trim_end_matches('/'));
-    format!("{base}/v1/online/lobbies?game_id={game_id}")
-}
-
-pub fn fetch_lobbies(url: &str) -> Result<Vec<Room>, String> {
-    let url = Url::parse(url)?;
-    let text = netio::http_get(&url).map_err(|e| format!("the lobby list: {e}"))?;
-    let parsed: LobbiesResponse = serde_json::from_str(&text)
-        .map_err(|e| format!("the lobby list is not JSON: {e}"))?;
-    if !parsed.success {
-        return Err("the lobby list says it failed".into());
+    ws.send_text(&proto::envelope(op, payload))?;
+    let reply = wait_for(&mut ws, answer, Duration::from_secs(10))?;
+    let lobby = reply.text("lobby_id");
+    if lobby.is_empty() {
+        return Err("the server put us in no lobby".into());
     }
-    let data = parsed.data.ok_or("the lobby list is empty")?;
-    Ok(data.lobbies.into_iter().map(as_room).collect())
-}
-
-fn as_room(lobby: Lobby) -> Room {
-    Room {
-        id: lobby.lobby_id,
-        node: lobby.node_id,
-        class: lobby.class,
-        status: lobby.status,
-        players: lobby.players,
-        max: lobby.max_players,
-        full: lobby.full,
-        region: lobby.region,
-    }
-}
-
-/// Keeps the list warm while the page shows it, and only then: the relay publishes
-/// it with a 30 s ttl, so a fetch every few seconds is enough.
-fn listing(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
-    loop {
-        if shared.lobbies_asked() {
-            let fresh = shared.rooms().at.is_none_or(|at| at.elapsed() > Duration::from_secs(3));
-            if fresh {
-                let cfg = live.config();
-                let Some(nodes_url) = cfg.relay_url() else {
-                    shared.set_rooms(Vec::new(), "no LAN server set".into());
-                    std::thread::sleep(Duration::from_millis(500));
-                    continue;
-                };
-                let url = lobbies_url(&nodes_url, &cfg.game_id);
-                match fetch_lobbies(&url) {
-                    Ok(list) => shared.set_rooms(list, String::new()),
-                    Err(why) => {
-                        (log)(&format!("multi: {why}"));
-                        let old = shared.rooms().list;
-                        shared.set_rooms(old, why);
-                    }
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
-/// The relay no longer has that lobby: a rejoin after a rename stops here
-/// rather than making a new one in its place.
-fn lobbies_gone(why: &str) -> bool {
-    why.contains("lobby_not_found") || why.starts_with("no node knows lobby")
+    let code = reply.text("code");
+    let (players, me) = lobby_people(&reply.payload);
+    Ok(Joined { ws, lobby, code, players, me, role: role.into() })
 }
 
 /// The players a lobby payload lists, and which of them is us.
@@ -790,7 +449,7 @@ fn lobby_people(payload: &Value) -> (Vec<String>, String) {
     (names, me)
 }
 
-/// One message from the node. `Ok(true)` when the player list changed.
+/// One message from the server. `Ok(true)` when the player list changed.
 fn handle(
     shared: &Shared,
     text: &str,
@@ -800,7 +459,7 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
-        (log)(&format!("multi: node error {code}: {why}"));
+        (log)(&format!("vicelan: server error {code}: {why}"));
         return Err(format!("{code}: {why}"));
     }
     match message.op.as_str() {
@@ -861,7 +520,7 @@ fn handle(
             let uid = player.get("player_uid").and_then(Value::as_str).unwrap_or_default();
             let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
             let name = if name.is_empty() { short(uid) } else { name.to_string() };
-            (log)(&format!("multi: {name} joined"));
+            (log)(&format!("vicelan: {name} joined"));
             if !name.is_empty() && !players.contains(&name) {
                 players.push(name);
             }
@@ -872,7 +531,7 @@ fn handle(
             let uid = player.get("player_uid").and_then(Value::as_str).unwrap_or_default();
             let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
             let name = if name.is_empty() { short(uid) } else { name.to_string() };
-            (log)(&format!("multi: {name} left"));
+            (log)(&format!("vicelan: {name} left"));
             players.retain(|p| p != &name);
             shared.drop_peer(uid);
             Ok(true)
@@ -894,7 +553,7 @@ fn handle(
             Ok(true)
         }
         "notice" => {
-            (log)(&format!("multi: notice {}: {}", message.text("code"), message.text("message")));
+            (log)(&format!("vicelan: notice {}: {}", message.text("code"), message.text("message")));
             Ok(false)
         }
         _ => Ok(false),
@@ -914,11 +573,11 @@ fn wait_for(ws: &mut Ws, op: &str, within: Duration) -> Result<Message, String> 
                     return Err(format!("{code}: {why}"));
                 }
             }
-            Some(Event::Closed) => return Err("the node closed the connection".into()),
+            Some(Event::Closed) => return Err("the server closed the connection".into()),
             None => {}
         }
     }
-    Err(format!("the node did not answer {op}"))
+    Err(format!("the server did not answer {op}"))
 }
 
 fn now_millis() -> u64 {
@@ -928,7 +587,7 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// The first characters of a player uid, for a name the node did not give.
+/// The last characters of a player uid, for a name the server did not give.
 fn short(uid: &str) -> String {
     let tail: String = uid.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
     if tail.is_empty() { "player".into() } else { format!("player-{tail}") }
@@ -938,139 +597,117 @@ fn short(uid: &str) -> String {
 mod tests {
     use super::*;
 
-    fn want_for(cfg: Config) -> (Shared, Live, Log) {
+    fn world(cfg: Config) -> (Shared, Live, Log) {
         let shared = Shared::new();
-        let live = Live::new(std::path::PathBuf::new(), std::path::PathBuf::new(), cfg);
+        let live = Live::new(std::path::PathBuf::new(), cfg);
         let log: Log = Arc::new(|_| {});
         (shared, live, log)
     }
 
     #[test]
-    fn the_menu_decides_what_the_next_session_does() {
-        let (shared, live, log) = want_for(Config { enabled: true, ..Config::default() });
-        let mut want = Want::default();
+    fn host_join_and_leave_are_written_into_the_settings() {
+        let (shared, live, log) = world(Config::default());
         let before = shared.epoch();
-        want.apply(Command::Create { public: true }, &shared, &live, &log);
-        assert_eq!(want.target, Some(Target::Create { public: true }));
-        assert!(!want.idle);
-        assert_ne!(shared.epoch(), before); // the session drops and dials again
-        want.apply(
-            Command::JoinRoom { id: "public::y".into(), node: "n2".into() },
-            &shared,
-            &live,
-            &log,
-        );
-        assert_eq!(want.target, Some(Target::JoinRoom { id: "public::y".into(), node: "n2".into() }));
-        want.apply(Command::Leave, &shared, &live, &log);
-        assert!(want.idle);
-        assert_eq!(want.target, Some(Target::Idle));
-        // The menu's switch wins over the file it was started with.
-        want.apply(Command::Enabled(false), &shared, &live, &log);
-        assert!(!want.effective(&live.config()).enabled);
+        apply(Command::Host { port: 9000, max_players: 4, code: String::new() }, &shared, &live, &log);
+        let cfg = live.config();
+        assert!(cfg.enabled);
+        assert_eq!((cfg.mode, cfg.port, cfg.max_players), (Mode::Host, 9000, 4));
+        assert_eq!(cfg.host_code.len(), 6, "a code is made up");
+        assert_ne!(shared.epoch(), before);
+        assert_eq!(server_of(&cfg).unwrap(), "127.0.0.1:9000");
+
+        // The code stays the same from one Host to the next.
+        let code = cfg.host_code.clone();
+        apply(Command::Host { port: 9000, max_players: 4, code: String::new() }, &shared, &live, &log);
+        assert_eq!(live.config().host_code, code);
+
+        apply(Command::Join { addr: "192.168.1.20".into(), code: "abc234".into() }, &shared, &live, &log);
+        let cfg = live.config();
+        assert_eq!((cfg.mode, cfg.join_addr.as_str(), cfg.join_code.as_str()), (Mode::Join, "192.168.1.20:7777", "ABC234"));
+        assert_eq!(server_of(&cfg).unwrap(), "192.168.1.20:7777");
+
+        apply(Command::Leave, &shared, &live, &log);
+        assert!(!live.config().enabled);
     }
 
     #[test]
-    fn a_rename_rejoins_the_lobby_we_are_in_and_never_makes_one() {
-        let (shared, live, log) = want_for(Config { enabled: true, ..Config::default() });
-        let mut want = Want::default();
+    fn a_join_without_an_address_or_a_code_says_so() {
+        let cfg = Config { mode: Mode::Join, ..Config::default() };
+        assert!(server_of(&cfg).unwrap_err().contains("address"));
+        let cfg = Config { mode: Mode::Join, join_addr: "10.0.0.2:7777".into(), ..Config::default() };
+        assert!(server_of(&cfg).unwrap_err().contains("code"));
+    }
 
-        // In a private lobby: the code is what brings us back.
-        shared.update(|s| {
-            s.code = "ABC234".into();
-            s.node_id = "n1".into();
+    /// Two games on one PC: one hosts from its settings, the other joins it by
+    /// address and code, and each sees the other walk.
+    #[test]
+    fn a_host_and_a_client_meet_and_see_each_other() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let start = |cfg: Config| {
+            let shared = Arc::new(Shared::new());
+            let live = Arc::new(Live::new(std::path::PathBuf::new(), cfg));
+            let log: Log = Arc::new(|_| {});
+            let (s, l) = (Arc::clone(&shared), Arc::clone(&live));
+            std::thread::spawn(move || run(s, l, log));
+            shared
+        };
+        let host = start(Config {
+            enabled: true,
+            mode: Mode::Host,
+            port,
+            host_code: "K7XQ2M".into(),
+            name: "host".into(),
+            ..Config::default()
         });
-        want.apply(Command::Name("moi".into()), &shared, &live, &log);
-        assert_eq!(want.target, Some(Target::JoinCode("ABC234".into())));
-        assert!(want.rejoin);
-        let cfg = want.effective(&live.config());
+        let guest = start(Config {
+            enabled: true,
+            mode: Mode::Join,
+            join_addr: format!("127.0.0.1:{port}"),
+            join_code: "K7XQ2M".into(),
+            name: "guest".into(),
+            ..Config::default()
+        });
+        let here = |p: [f32; 3]| crate::share::Local {
+            p,
+            h: 0.0,
+            hp: 200,
+            alive: true,
+            at: Instant::now(),
+            vehicle: None,
+            gun: Gun::default(),
+            model: 0,
+        };
+        host.set_local(Some(here([1.0, 2.0, 3.0])));
+        guest.set_local(Some(here([4.0, 5.0, 6.0])));
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && (host.peers().is_empty() || guest.peers().is_empty()) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (h, g) = (host.status(), guest.status());
+        assert!(h.connected && g.connected, "host: {h:?}\nguest: {g:?}");
+        assert_eq!((h.role.as_str(), g.role.as_str()), ("host", "client"));
+        assert_eq!((h.code.as_str(), g.code.as_str()), ("K7XQ2M", "K7XQ2M"));
+        assert_eq!(host.peers()[0].1.name, "guest");
+        assert_eq!(guest.peers()[0].1.p, [1.0, 2.0, 3.0]);
+
+        // Leaving: the client is out, and the host sees it go.
+        guest.ask(Command::Leave);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && guest.status().connected {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!guest.status().connected);
+        assert!(!guest.status().enabled);
+    }
+
+    #[test]
+    fn a_rename_keeps_the_session() {
+        let (shared, live, log) = world(Config { enabled: true, ..Config::default() });
+        apply(Command::Name("moi".into()), &shared, &live, &log);
+        let cfg = live.config();
         assert_eq!(cfg.name, "moi");
         assert!(cfg.enabled);
-
-        // In a public one: its id, on the node that hosts it.
-        let (shared, live, log) = want_for(Config::default());
-        shared.update(|s| {
-            s.room = "public::x".into();
-            s.node_id = "n1".into();
-        });
-        let mut want = Want::default();
-        want.apply(Command::Name("moi".into()), &shared, &live, &log);
-        assert_eq!(
-            want.target,
-            Some(Target::JoinRoom { id: "public::x".into(), node: "n1".into() })
-        );
-
-        // In no lobby at all: nothing to rejoin, and nothing is created.
-        let (shared, live, log) = want_for(Config::default());
-        let mut want = Want::default();
-        want.apply(Command::Name("moi".into()), &shared, &live, &log);
-        assert_eq!(want.target, None);
-        assert!(!want.rejoin);
-    }
-
-    #[test]
-    fn the_lobby_list_lives_beside_the_node_list() {
-        assert_eq!(
-            lobbies_url("http://192.168.1.20:7777/nodes.json", "america"),
-            "http://192.168.1.20:7777/v1/online/lobbies?game_id=america"
-        );
-        assert_eq!(
-            lobbies_url("http://example.test/base/", "america"),
-            "http://example.test/base/v1/online/lobbies?game_id=america"
-        );
-    }
-
-    #[test]
-    fn a_public_lobby_is_rejoined_by_its_id_and_a_private_one_by_its_code() {
-        let payload = serde_json::json!({
-            "lobby_id": "public::abc",
-            "player_uid": "anon_1",
-            "players": [{ "player_uid": "anon_1", "username": "moi" }]
-        });
-        let public = answered(&payload, "public::abc".into(), String::new(), true);
-        assert_eq!(public.room, "public::abc");
-        assert!(public.code.is_empty());
-        assert!(public.created);
-        assert_eq!(public.name, "moi");
-
-        let mut private = payload.clone();
-        private["lobby_id"] = "private::x".into();
-        let private = answered(&private, "private::x".into(), "ABC234".into(), true);
-        assert!(private.room.is_empty());
-        assert_eq!(private.code, "ABC234");
-    }
-
-    #[test]
-    fn a_lobby_the_service_lost_is_not_dialled_again() {
-        assert!(lobbies_gone("lobby_not_found: Lobby introuvable"));
-        assert!(lobbies_gone("no node knows lobby ABC234 (lobby_not_found: plein)"));
-        assert!(!lobbies_gone("the node closed the connection"));
-    }
-
-    fn node(id: &str, players: u32) -> Node {
-        Node {
-            id: id.into(),
-            url: format!("ws://{id}.test"),
-            current_players: players,
-            ..Node::default()
-        }
-    }
-
-    #[test]
-    fn the_quietest_node_comes_first() {
-        let nodes = vec![node("busy", 40), node("quiet", 0)];
-        assert_eq!(pick(&nodes, &Config::default()).unwrap().id, "quiet");
-    }
-
-    #[test]
-    fn every_node_is_offered_as_a_place_to_look() {
-        let nodes = vec![node("a", 5), node("b", 1)];
-        let order: Vec<&str> = pick_all(&nodes, &Config::default())
-            .unwrap()
-            .into_iter()
-            .map(|n| n.id.as_str())
-            .collect();
-        assert_eq!(order, vec!["b", "a"]);
-        assert!(pick_all(&[], &Config::default()).is_err());
     }
 
     #[test]

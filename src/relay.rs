@@ -1,17 +1,17 @@
-//! The relay of a local network: the node the mod talks to, so a lobby lives on
-//! one PC of the LAN and nothing leaves the house.
+//! The server: lobbies on one PC of the local network, and the relay that
+//! passes each player's packets to the others of their lobby.
 //!
-//! One port serves everything the mod asks for:
+//! One TCP port serves it all:
 //!
-//! * `GET /nodes.json`            the node list (one node: this one)
-//! * `GET /v1/online/lobbies`     the public lobbies
-//! * `GET /ws` (upgrade)          the WebSocket: hello, create_lobby, join,
-//!                                relay, ping -- the envelopes of [`crate::proto`]
+//! * `GET /ws` (upgrade): the WebSocket -- hello, create_lobby, join, relay,
+//!   ping, the envelopes of [`crate::proto`];
+//! * `GET /`: one line saying what runs here (open it in a browser to check
+//!   the port is reachable).
 //!
-//! It runs inside the game (Addons > Kerosene Multi > Multiplayer > Host a
-//! LAN server) or on its own as the `lanrelay` binary.  The node's address in
-//! the list is the `Host:` the client used to reach it, so there is no IP to
-//! configure.  No TLS and no accounts: it is meant for a trusted LAN.
+//! It runs inside the game of the player who hosts (F7 > Host), or on its own
+//! as `vicelan-server.exe`.  A host opens its lobby under a code of its own
+//! choosing, so the others can come back with the same code after it
+//! restarts.  No TLS and no accounts: it is meant for a trusted LAN.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -26,7 +26,6 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const NODE_ID: &str = "lan-1";
 const MAX_FRAME: usize = 1 << 20;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -43,10 +42,10 @@ struct Player {
 
 struct Lobby {
     id: String,
-    /// Empty for a public lobby.
     code: String,
-    public: bool,
     max: usize,
+    /// Opened by the server itself (`vicelan-server`): kept when empty.
+    standing: bool,
     players: Vec<Player>,
 }
 
@@ -75,11 +74,26 @@ type Shared = Arc<Server>;
 
 /// Listens on `0.0.0.0:port` until `stop` is set.  Blocks the calling thread.
 pub fn serve(port: u16, stop: Arc<AtomicBool>, log: Log) -> Result<(), String> {
+    serve_with(port, stop, log, None)
+}
+
+/// [`serve`], with one lobby open from the start under `code`, kept open when
+/// everyone has left: the standalone server's, which no game opens.
+pub fn serve_lobby(port: u16, stop: Arc<AtomicBool>, log: Log, code: &str, max: usize) -> Result<(), String> {
+    serve_with(port, stop, log, Some((code.to_ascii_uppercase(), max.clamp(1, 64))))
+}
+
+fn serve_with(port: u16, stop: Arc<AtomicBool>, log: Log, standing: Option<(String, usize)>) -> Result<(), String> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .map_err(|e| format!("cannot listen on port {port}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    (log)(&format!("lanrelay: listening on 0.0.0.0:{port}"));
-    let hub: Shared = Arc::new(Server { hub: Mutex::new(Hub::default()), log });
+    (log)(&format!("server: listening on 0.0.0.0:{port}"));
+    let mut lobbies = HashMap::new();
+    if let Some((code, max)) = standing {
+        let id = format!("lobby::{}", code.to_ascii_lowercase());
+        lobbies.insert(id.clone(), Lobby { id, code, max, standing: true, players: Vec::new() });
+    }
+    let hub: Shared = Arc::new(Server { hub: Mutex::new(Hub { lobbies }), log });
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -89,7 +103,7 @@ pub fn serve(port: u16, stop: Arc<AtomicBool>, log: Log) -> Result<(), String> {
                     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
                     if let Err(why) = serve_one(stream, &hub, &peer) {
                         if !why.is_empty() {
-                            hub.say(&format!("lanrelay: {peer}: {why}"));
+                            hub.say(&format!("server: {peer}: {why}"));
                         }
                     }
                 });
@@ -110,7 +124,7 @@ pub fn serve(port: u16, stop: Arc<AtomicBool>, log: Log) -> Result<(), String> {
             }
         }
     }
-    hub.say("lanrelay: stopped");
+    hub.say("server: stopped");
     Ok(())
 }
 
@@ -121,10 +135,6 @@ pub fn local_ip() -> Option<String> {
     socket.connect("192.168.255.255:9").ok().or_else(|| socket.connect("10.255.255.255:9").ok())?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_unspecified() && !ip.is_loopback()).then(|| ip.to_string())
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn random() -> u64 {
@@ -138,16 +148,22 @@ fn random() -> u64 {
     x
 }
 
+/// A fresh lobby code: six of the letters and digits that cannot be mistaken
+/// for one another.
+pub fn make_code() -> String {
+    let mut x = random();
+    (0..6)
+        .map(|_| {
+            let c = CODE_ALPHABET[(x % CODE_ALPHABET.len() as u64) as usize] as char;
+            x /= CODE_ALPHABET.len() as u64;
+            c
+        })
+        .collect()
+}
+
 fn new_code(hub: &Hub) -> String {
     loop {
-        let mut x = random();
-        let code: String = (0..6)
-            .map(|_| {
-                let c = CODE_ALPHABET[(x % CODE_ALPHABET.len() as u64) as usize] as char;
-                x /= CODE_ALPHABET.len() as u64;
-                c
-            })
-            .collect();
+        let code = make_code();
         if !hub.lobbies.values().any(|l| l.code == code) {
             return code;
         }
@@ -179,12 +195,11 @@ fn serve_one(mut stream: TcpStream, hub: &Shared, peer: &str) -> Result<(), Stri
     let mut lines = head.lines();
     let request = lines.next().unwrap_or_default();
     let target = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-    let (mut host, mut key, mut upgrade) = (String::new(), String::new(), false);
+    let (mut key, mut upgrade) = (String::new(), false);
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { continue };
         let value = value.trim();
         match name.trim().to_ascii_lowercase().as_str() {
-            "host" => host = value.to_string(),
             "sec-websocket-key" => key = value.to_string(),
             "upgrade" => upgrade = value.eq_ignore_ascii_case("websocket"),
             _ => {}
@@ -206,72 +221,25 @@ fn serve_one(mut stream: TcpStream, hub: &Shared, peer: &str) -> Result<(), Stri
         return websocket(stream, rest, hub, peer);
     }
 
-    let body = match path {
-        "/nodes.json" => {
-            let host = if host.is_empty() { "127.0.0.1:7777".to_string() } else { host };
-            let players: usize = hub.lock().unwrap_or_else(PoisonError::into_inner).lobbies.values().map(|l| l.players.len()).sum();
-            json!({
-                "success": true,
-                "data": {
-                    "generated_at": now_secs(),
-                    "ttl": 30,
-                    "nodes": [{
-                        "id": NODE_ID,
-                        "name": "LAN relay",
-                        "url": format!("ws://{host}"),
-                        "region": "lan",
-                        "max_players": 64,
-                        "current_players": players,
-                        "version": 1,
-                        "ttl": 30
-                    }]
-                }
-            })
-        }
-        "/v1/online/lobbies" => {
-            let game = target
-                .split_once("game_id=")
-                .map(|(_, g)| g.split('&').next().unwrap_or("").to_string())
-                .unwrap_or_default();
-            let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
-            let list: Vec<Value> = hub
-                .lobbies
-                .values()
-                .filter(|l| l.public)
-                .map(|l| {
-                    json!({
-                        "lobby_id": l.id,
-                        "node_id": NODE_ID,
-                        "game_id": game,
-                        "class": "lan",
-                        "status": if l.players.len() >= l.max { "full" } else { "waiting" },
-                        "players": l.players.len(),
-                        "max_players": l.max,
-                        "full": l.players.len() >= l.max,
-                        "region": "lan",
-                        "version": 1
-                    })
-                })
-                .collect();
-            json!({ "success": true, "data": { "game_id": game, "node_id": NODE_ID,
-                    "generated_at": now_secs(), "ttl": 30, "lobbies": list } })
-        }
-        _ => {
-            let text = "not found";
-            let reply = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                text.len()
-            );
-            let _ = stream.write_all(reply.as_bytes());
-            return Err(String::new());
-        }
+    let (status, text) = if path == "/" {
+        let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let players: usize = hub.lobbies.values().map(|l| l.players.len()).sum();
+        (
+            "200 OK",
+            format!(
+                "ViceLAN server {}: {} lobbies, {players} players\n",
+                crate::VERSION,
+                hub.lobbies.len()
+            ),
+        )
+    } else {
+        ("404 Not Found", "not found\n".to_string())
     };
-    let text = body.to_string();
     let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
     );
-    stream.write_all(reply.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = stream.write_all(reply.as_bytes());
     Err(String::new())
 }
 
@@ -419,7 +387,7 @@ fn handle(text: &str, out: &Out, hub: &Shared, session: &mut Session, peer: &str
     let op = message.get("op").and_then(Value::as_str).unwrap_or("");
     let payload = message.get("payload").cloned().unwrap_or(Value::Null);
     match op {
-        "hello" => say(out, "hello_ack", json!({ "node_id": NODE_ID, "player_uid": session.uid })),
+        "hello" => say(out, "hello_ack", json!({ "player_uid": session.uid })),
         "ping" => say(out, "pong", json!({ "ts": payload.get("ts").cloned().unwrap_or(Value::Null) })),
         "create_lobby" | "join" => {
             leave(hub, session);
@@ -452,31 +420,27 @@ fn enter(out: &Out, server: &Shared, session: &mut Session, create: bool, payloa
     let wanted = payload.get("username").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let mut hub = server.lock().unwrap_or_else(PoisonError::into_inner);
 
-    let id = if create {
-        let public = payload.get("public").and_then(Value::as_bool).unwrap_or(false);
-        let max = payload.get("max_players").and_then(Value::as_u64).unwrap_or(8).clamp(1, 64) as usize;
-        let tag = format!("{:04x}", random() as u16);
-        let (id, code) = if public {
-            (format!("public::{tag}"), String::new())
-        } else {
-            let code = new_code(&hub);
-            (format!("private::{}", code.to_ascii_lowercase()), code)
-        };
-        hub.lobbies.insert(id.clone(), Lobby { id: id.clone(), code, public, max, players: Vec::new() });
-        id
-    } else {
-        let found = if let Some(code) = payload.get("code").and_then(Value::as_str).filter(|c| !c.is_empty()) {
-            let code = code.trim().to_ascii_uppercase();
-            hub.lobbies.values().find(|l| l.code == code).map(|l| l.id.clone())
-        } else if let Some(room) = payload.get("room_id").and_then(Value::as_str) {
-            hub.lobbies.contains_key(room).then(|| room.to_string())
-        } else {
-            None
-        };
-        match found {
-            Some(id) => id,
-            None => return fail(out, "lobby_not_found", "no such lobby on this relay"),
+    let asked = payload
+        .get("code")
+        .and_then(Value::as_str)
+        .map(|c| c.trim().to_ascii_uppercase())
+        .filter(|c| !c.is_empty());
+    let found = asked.as_ref().and_then(|code| hub.lobbies.values().find(|l| l.code == *code).map(|l| l.id.clone()));
+    let id = match (create, found) {
+        // A host coming back to the lobby it opened (a restart, a dropped
+        // connection): the others may still be in it.
+        (true, Some(id)) | (false, Some(id)) => id,
+        (true, None) => {
+            let max = payload.get("max_players").and_then(Value::as_u64).unwrap_or(8).clamp(1, 64) as usize;
+            let code = match asked {
+                Some(code) if code.len() == 6 && code.bytes().all(|b| b.is_ascii_alphanumeric()) => code,
+                _ => new_code(&hub),
+            };
+            let id = format!("lobby::{}", code.to_ascii_lowercase());
+            hub.lobbies.insert(id.clone(), Lobby { id: id.clone(), code, max, standing: false, players: Vec::new() });
+            id
         }
+        (false, None) => return fail(out, "lobby_not_found", "no such lobby on this server"),
     };
 
     let lobby = hub.lobbies.get_mut(&id).expect("the lobby was just found or made");
@@ -505,7 +469,7 @@ fn enter(out: &Out, server: &Shared, session: &mut Session, create: bool, payloa
         "players": lobby.players.iter().map(player_json).collect::<Vec<_>>(),
     });
     let count = lobby.players.len();
-    let (code, public) = (lobby.code.clone(), lobby.public);
+    let code = lobby.code.clone();
     drop(hub);
 
     say(out, if create { "lobby_created" } else { "lobby_info" }, info);
@@ -513,10 +477,8 @@ fn enter(out: &Out, server: &Shared, session: &mut Session, create: bool, payloa
         say(&other, "player_joined", json!({ "player": joined }));
     }
     server.say(&format!(
-        "lanrelay: {name} ({peer}) {} {} lobby {} ({count} players)",
-        if create { "created the" } else { "joined the" },
-        if public { "public" } else { "private" },
-        if public { id } else { code },
+        "server: {name} ({peer}) {} lobby {code} ({count} players)",
+        if create { "opened" } else { "joined" },
     ));
 }
 
@@ -528,13 +490,13 @@ fn leave(hub: &Shared, session: &mut Session) {
         let gone = lobby.players.iter().find(|p| p.uid == session.uid).map(player_json);
         lobby.players.retain(|p| p.uid != session.uid);
         let others: Vec<Out> = lobby.players.iter().map(|p| Arc::clone(&p.out)).collect();
-        if lobby.players.is_empty() {
+        if lobby.players.is_empty() && !lobby.standing {
             hub.lobbies.remove(&id);
         }
         (others, gone)
     };
     if let Some(gone) = gone {
-        hub.say(&format!("lanrelay: {} left {id}", session.name));
+        hub.say(&format!("server: {} left {id}", session.name));
         for other in others {
             say(&other, "player_left", json!({ "player": gone }));
         }
@@ -573,17 +535,15 @@ mod tests {
         let server = std::thread::spawn(move || serve(port, flag, log));
         std::thread::sleep(Duration::from_millis(300));
 
-        let nodes = crate::net::fetch_nodes(&format!("http://127.0.0.1:{port}/nodes.json")).unwrap();
-        assert_eq!(nodes.len(), 1);
-        let url = Url::parse(&nodes[0].ws_url()).unwrap();
+        let url = Url::parse(&format!("ws://127.0.0.1:{port}/ws")).unwrap();
 
         let mut host = Ws::connect(&url).unwrap();
         host.send_text(&proto::envelope("hello", json!({"game_id": "america"}))).unwrap();
-        assert_eq!(next(&mut host, "hello_ack").text("node_id"), nodes[0].id);
-        host.send_text(&proto::envelope("create_lobby", json!({"username": "host"}))).unwrap();
+        next(&mut host, "hello_ack");
+        host.send_text(&proto::envelope("create_lobby", json!({"username": "host", "code": "k7xq2m"}))).unwrap();
         let made = next(&mut host, "lobby_created");
         let code = made.text("code");
-        assert_eq!(code.len(), 6);
+        assert_eq!(code, "K7XQ2M", "the host's own code is kept");
         let lobby = made.text("lobby_id");
 
         let mut guest = Ws::connect(&url).unwrap();
@@ -597,9 +557,14 @@ mod tests {
         let heard = next(&mut host, "data_relay");
         assert_eq!(heard.payload["data"]["n"], "guest");
 
-        let lobbies = crate::net::fetch_lobbies(&format!("http://127.0.0.1:{port}/v1/online/lobbies?game_id=america"))
-            .unwrap();
-        assert!(lobbies.is_empty(), "a private lobby is not listed");
+        // The host comes back under the same code: same lobby, guest still in it.
+        drop(host);
+        std::thread::sleep(Duration::from_millis(200));
+        let mut back = Ws::connect(&url).unwrap();
+        back.send_text(&proto::envelope("create_lobby", json!({"username": "host", "code": "K7XQ2M"}))).unwrap();
+        let again = next(&mut back, "lobby_created");
+        assert_eq!(again.text("lobby_id"), lobby);
+        assert_eq!(again.payload["players"].as_array().unwrap().len(), 2);
 
         guest.send_text(&proto::envelope("join", json!({"code": "ZZZZZZ"}))).unwrap();
         let none = next(&mut guest, "error");

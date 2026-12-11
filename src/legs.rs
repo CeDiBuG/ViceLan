@@ -261,7 +261,7 @@ pub fn pushed(mode: u8) -> bool {
 // ---- A peer off the ground -----------------------------------------------------
 //
 // A double on its own legs walks on the ground, so it cannot go after a peer
-// who is not on it: one flying (Kerosene's noclip), on a ladder, swimming, or
+// who is not on it: one flying (a noclip), on a ladder, swimming, or
 // somewhere this game has no floor for.  Such a peer's double is placed where
 // its packets say, frame by frame, as a double with no legs is, and walks
 // again once the peer is back on the ground.  No packet says a peer is in the
@@ -279,7 +279,7 @@ pub const ALOFT_OVER: f32 = 3.0;
 pub const ALOFT_UNDER: f32 = 2.0;
 /// The speed over which a peer is not on its legs whatever is under it, and
 /// the one under which it may be again, in metres per second: a sprint is 7
-/// to 7.5, and Kerosene's noclip flies at 10.
+/// to 7.5, and a noclip flies at 10.
 pub const ALOFT_FAST: f32 = 9.0;
 pub const ALOFT_SLOW: f32 = 8.2;
 /// How fast a peer comes down when it is falling, in metres per second: half
@@ -388,7 +388,7 @@ pub const GAUGE_DOUBT: u32 = 60;
 
 /// The check of the game's reading of the ground just under a ped (asked for
 /// from above its head, so that a roof over it is not taken for the ground).
-/// Kerosene only ever asks from high over a place, so this reading is tried on
+/// A trainer only ever asks from high over a place, so this reading is tried on
 /// the one ped known to stand on the ground, the local player on its feet,
 /// before it decides anything for another player.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -562,8 +562,8 @@ impl Auto {
 // Before the tour, the legs test asks the game which movement orders it takes
 // at all.  Each trial gives one order to the two copies, which stand where they
 // were made and are not placed while it runs, and the last gives the walk
-// order to a pedestrian of the street instead.  Kerosene's orders are given
-// with Kerosene's own arguments: what walks there is what this game takes.
+// order to a pedestrian of the street instead.  Those orders are given
+// with the arguments known to work: what walks there is what this game takes.
 
 /// One order the probe tries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,19 +571,19 @@ pub enum Trial {
     /// The walk order exactly as the tour gives it (setting A), to a point
     /// [`TRIAL_REACH`] metres along the line.
     Straight,
-    /// The same after `CLEAR_PED_TASKS_IMMEDIATELY`: what Kerosene does to
+    /// The same after `CLEAR_PED_TASKS_IMMEDIATELY`: what a trainer does to
     /// every bodyguard it spawns before it gives it anything.
     ClearedStraight,
     /// The walk order with no time limit (`-1`, never warp): larp ignores it
     /// with 20 s and with 3 s, and a limit the game's clock misreads would
     /// end it at once.
     StraightForever,
-    /// `TASK_GO_TO_COORD_ANY_MEANS` to that point, as Kerosene's lab gives it.
+    /// `TASK_GO_TO_COORD_ANY_MEANS` to that point, as the native tests gives it.
     AnyMeans,
-    /// `TASK_WANDER_STANDARD`, as Kerosene's lab gives it.
+    /// `TASK_WANDER_STANDARD`, as the native tests gives it.
     Wander,
     /// `TASK_FOLLOW_TO_OFFSET_OF_ENTITY` after the player, with the arguments
-    /// Kerosene's bodyguards are given.
+    /// trainer bodyguards are given.
     FollowPlayer,
     /// The walk order with no time limit, given to a pedestrian of the
     /// street: whether this game takes it at all, or only refuses it from the
@@ -627,9 +627,9 @@ impl Trial {
             Trial::Straight => "walk order, as the tour gives it",
             Trial::ClearedStraight => "walk order after clearing the ped at once",
             Trial::StraightForever => "walk order with no time limit",
-            Trial::AnyMeans => "go-to order (Kerosene's lab)",
-            Trial::Wander => "wander order (Kerosene's lab)",
-            Trial::FollowPlayer => "follow order after you (Kerosene's bodyguards)",
+            Trial::AnyMeans => "go-to order (the native tests)",
+            Trial::Wander => "wander order (the native tests)",
+            Trial::FollowPlayer => "follow order after you (trainer bodyguards)",
             Trial::Street => "walk order with no time limit, to a pedestrian of the street",
         }
     }
@@ -806,7 +806,7 @@ pub fn guide_spot_at(goal: [f32; 3], v: [f32; 3], moving: bool, lead: f32) -> [f
 //
 // This game moves a ped on foot by its animation: a velocity set on it is
 // undone the next frame, and a ped put somewhere every frame stops walking
-// (Kerosene's Run Speed notes, measured in game; the legs test saw the same).
+// (Run Speed notes, measured in game; the legs test saw the same).
 // What moves a walking ped without stopping it is a relative force of type 1
 // applied every frame: about 0.8 m/s more for each unit of force, while it
 // lasts, and nothing that builds up while the ped is on the ground.  So a
@@ -814,7 +814,7 @@ pub fn guide_spot_at(goal: [f32; 3], v: [f32; 3], moving: bool, lead: f32) -> [f
 // guide's lead adapts until the double's own legs keep the pace and the push
 // is only there to correct.
 
-/// Extra speed per unit of force on the ground, in m/s (Kerosene's measure).
+/// Extra speed per unit of force on the ground, in m/s (measured in game).
 pub const PUSH_PER_UNIT: f32 = 0.8;
 /// How much faster a double is pushed for each metre it is off, in m/s.
 pub const PUSH_GAIN: f32 = 1.2;
@@ -1001,7 +1001,7 @@ fn mirrored(lap: u32, s: f32, sign: f32) -> (f32, f32) {
 
 /// The heading that looks along (`dx`, `dy`), in the game's own unit: radians,
 /// `0` looking along +Y and growing anticlockwise, so a heading of `h` looks
-/// along `(-sin h, cos h)` (Kerosene's `headingTo`).
+/// along `(-sin h, cos h)` (the usual heading convention).
 pub fn heading_along(dx: f32, dy: f32) -> f32 {
     (-dx).atan2(dy).rem_euclid(std::f32::consts::TAU)
 }
@@ -1761,7 +1761,7 @@ mod tests {
         assert_eq!(off_ground(Some(2.5), 0.0, 0.0, false), Some(false));
         assert_eq!(off_ground(Some(2.5), 0.0, 0.0, true), Some(true));
         assert_eq!(off_ground(Some(1.9), 0.0, 0.0, true), Some(false));
-        // A sprint is legs; Kerosene's noclip along the street (10 m/s) is not.
+        // A sprint is legs; a noclip along the street (10 m/s) is not.
         assert_eq!(off_ground(Some(1.0), 7.5, 0.0, false), Some(false));
         assert_eq!(off_ground(Some(1.0), 10.0, 0.0, false), Some(true));
         assert_eq!(off_ground(Some(1.0), 8.6, 0.0, false), Some(false));
@@ -1840,7 +1840,7 @@ mod tests {
     #[test]
     fn a_flight_is_seen_in_a_second_or_so_and_its_landing_within_half_a_second() {
         for every in [0.1, 0.11, 0.037] {
-            // Standing a second, straight up at 10 m/s to 31 m (Kerosene's
+            // Standing a second, straight up at 10 m/s to 31 m (a trainer's
             // noclip), hanging there, down again at 2 m/s, standing.
             let height = |t: f32| match t {
                 t if t < 1.0 => 1.0,
