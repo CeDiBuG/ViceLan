@@ -113,7 +113,7 @@ pub enum Command {
     /// Fetch the public lobby list again.
     Refresh,
     /// Use the relay of another PC of the LAN (`IP:port`); empty goes back to
-    /// the Internet nodes.
+    /// nothing (no server).
     LanHost(String),
     /// Run a relay in this game, for the other PCs of the LAN.
     LanServe(bool),

@@ -9,10 +9,8 @@ pub struct Config {
     /// player turns it on: a mod that dials out on its
     /// own the first time it is installed does not.
     pub enabled: bool,
-    /// Where the node list comes from.
-    pub nodes_url: String,
-    /// A relay on the local network, `IP:port`.  Non-empty: it replaces
-    /// `nodes_url`, and nothing goes to the Internet.
+    /// The relay to play on, `IP:port`: another PC's, or this game's own when
+    /// `lan_serve` is on.  Empty: no server, so nothing is dialled.
     pub lan_host: String,
     /// Run that relay inside this game, so friends on the LAN can join it.
     pub lan_serve: bool,
@@ -34,9 +32,6 @@ pub struct Config {
     pub name: String,
     /// Room size asked for when we create the lobby.
     pub max_players: u32,
-    /// A node id to use instead of picking the quietest one that names the
-    /// game.
-    pub node_id: String,
     /// State packets per second (1..=30).
     pub sync_hz: u32,
     /// The ped remote players are drawn with: a name or `0x…` key.
@@ -102,8 +97,6 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             enabled: false,
-            // The service the game's own node list is published at.
-            nodes_url: "https://online-services.rocknite-studio.com/nodes.json".into(),
             lan_host: String::new(),
             lan_serve: false,
             lan_port: 7777,
@@ -114,7 +107,6 @@ impl Default for Config {
             lobby_node: String::new(),
             name: String::new(),
             max_players: 8,
-            node_id: String::new(),
             sync_hz: 20,
             ped_model: "player_story000_00".into(),
             hud: true,
@@ -146,13 +138,9 @@ pub fn clean_host(text: &str) -> String {
 }
 
 impl Config {
-    /// The node list to read: the LAN relay when one is named, else `nodes_url`.
-    pub fn nodes_url_effective(&self) -> String {
-        if self.lan_host.is_empty() {
-            self.nodes_url.clone()
-        } else {
-            format!("http://{}/nodes.json", self.lan_host)
-        }
+    /// The relay's node list, when a relay is named.
+    pub fn relay_url(&self) -> Option<String> {
+        (!self.lan_host.is_empty()).then(|| format!("http://{}/nodes.json", self.lan_host))
     }
 
     pub fn parse(text: &str) -> Config {
@@ -169,7 +157,8 @@ impl Config {
                 "enabled" | "on" => {
                     cfg.enabled = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
-                "nodes_url" if !value.is_empty() => cfg.nodes_url = value.into(),
+                // An older file named the relay by its node list's URL.
+                "nodes_url" if cfg.lan_host.is_empty() => cfg.lan_host = clean_host(value),
                 "lan_host" => cfg.lan_host = clean_host(value),
                 "lan_serve" => {
                     cfg.lan_serve = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no" | "")
@@ -195,7 +184,6 @@ impl Config {
                         cfg.max_players = n.clamp(1, 64);
                     }
                 }
-                "node" | "node_id" => cfg.node_id = value.into(),
                 "sync_hz" => {
                     if let Ok(n) = value.parse::<u32>() {
                         cfg.sync_hz = n.clamp(1, 30);
@@ -270,12 +258,9 @@ impl Config {
              # Off until you turn it on: open Addons > Kerosene Multi.  0: nothing\n\
              # is sent and no ped is drawn.\n\
              enabled={}\n\
-             # Where the node list comes from (no account needed: players without\n\
-             # one are placed in the `crack` lobby, which is what this mod uses).\n\
-             nodes_url={}\n\
-             # Local network, no Internet: `lan_host` is another PC's relay\n\
-             # (IP:port), or empty to use the Internet nodes above.  lan_serve=1\n\
-             # runs a relay in this game on lan_port, for the others to join.\n\
+             # The relay to play on: another PC's (IP:port), or this game's own\n\
+             # when lan_serve=1.  lan_serve=1 runs a relay in this game on\n\
+             # lan_port, for the others to join.\n\
              lan_host={}\n\
              lan_serve={}\n\
              lan_port={}\n\
@@ -296,9 +281,6 @@ impl Config {
              name={}\n\
              # Room size asked for when creating a lobby (1-64).\n\
              max_players={}\n\
-             # Use this node id instead of the quietest node that lists the\n\
-             # game by name.\n\
-             node_id=\n\
              # Position updates per second (1-30).\n\
              sync_hz={}\n\
              # The ped remote players are drawn with (a model name or a 0x key).\n\
@@ -364,7 +346,6 @@ impl Config {
              legs_test={}\n\
 ",
             if c.enabled { 1 } else { 0 },
-            c.nodes_url,
             c.lan_host,
             if c.lan_serve { 1 } else { 0 },
             c.lan_port,
@@ -454,14 +435,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lan_host_replaces_the_internet_nodes() {
+    fn a_lan_host_names_the_relay() {
         let mut c = Config::parse("lan_host=192.168.1.20\nlan_serve=1\nlan_port=9000\n");
         assert_eq!(c.lan_host, "192.168.1.20:7777");
         assert!(c.lan_serve);
         assert_eq!(c.lan_port, 9000);
-        assert_eq!(c.nodes_url_effective(), "http://192.168.1.20:7777/nodes.json");
+        assert_eq!(c.relay_url().as_deref(), Some("http://192.168.1.20:7777/nodes.json"));
         c.lan_host.clear();
-        assert!(c.nodes_url_effective().starts_with("https://"));
+        assert_eq!(c.relay_url(), None);
+        // An older file named the relay by its node list.
+        let old = Config::parse("nodes_url=http://10.0.0.9:7777/nodes.json\n");
+        assert_eq!(old.lan_host, "10.0.0.9:7777");
         assert_eq!(clean_host("http://10.0.0.5:8000/nodes.json"), "10.0.0.5:8000");
         assert_eq!(clean_host("bad host"), "");
         let back = Config::parse(&Config::parse("lan_host=10.0.0.5:8000\nlan_serve=1\n").to_text());
@@ -469,21 +453,20 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_the_game_and_the_service() {
+    fn the_defaults_are_the_game_and_no_server() {
         let c = Config::default();
         assert_eq!(c.game_id, "america");
-        assert_eq!(c.nodes_url, "https://online-services.rocknite-studio.com/nodes.json");
+        assert!(c.lan_host.is_empty() && !c.lan_serve);
         assert_eq!(c.sync_hz, 20);
     }
 
     #[test]
     fn values_are_read_and_clamped() {
         let c = Config::parse(
-            "[multi]\nnodes_url=https://example.test/nodes.json\ngame_id=america\nlobby_code=abc234\n\
+            "[multi]\ngame_id=america\nlobby_code=abc234\n\
              max_players=999\nsync_hz=0\nped_model=0x6B13B6B43F959856\nhud=off\nname=VeryLongName0123456789\n\
-             lobby_public=1\nlobby_room=public::abc\nlobby_node=rs-eu-fr-one\n",
+             lobby_public=1\nlobby_room=public::abc\nlobby_node=lan-1\n",
         );
-        assert_eq!(c.nodes_url, "https://example.test/nodes.json");
         assert_eq!(c.lobby_code, "ABC234");
         assert_eq!(c.max_players, 64);
         assert_eq!(c.sync_hz, 1);
@@ -493,7 +476,7 @@ mod tests {
         assert_eq!(c.name.chars().count(), 20);
         assert!(c.lobby_public);
         assert_eq!(c.lobby_room, "public::abc");
-        assert_eq!(c.lobby_node, "rs-eu-fr-one");
+        assert_eq!(c.lobby_node, "lan-1");
         assert!(!Config::parse("lobby_public=off\n").lobby_public);
     }
 

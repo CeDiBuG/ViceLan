@@ -1,15 +1,12 @@
-//! Sockets and TLS: a URL, a stream that may be TLS, and a plain HTTP GET.
-//!
-//! The TLS is the platform's own (`native-tls`: SChannel on Windows, which is
-//! what Wine implements, OpenSSL on Linux), so the mod carries no TLS code and
-//! trusts the machine's root certificates.
+//! Sockets: a URL, a plain TCP stream, and a plain HTTP GET.  The LAN relay
+//! speaks no TLS, so there is none here.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// A parsed `ws://`, `wss://`, `http://` or `https://` URL.
+/// A parsed `ws://` or `http://` URL.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Url {
     pub scheme: String,
@@ -26,8 +23,7 @@ impl Url {
         let scheme = scheme.to_ascii_lowercase();
         let default_port = match scheme.as_str() {
             "ws" | "http" => 80,
-            "wss" | "https" => 443,
-            other => return Err(format!("unsupported scheme {other}")),
+            other => return Err(format!("unsupported scheme {other} (the LAN relay is plain ws/http)")),
         };
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
@@ -45,28 +41,21 @@ impl Url {
         Ok(Url { scheme, host, port, path: path.to_string() })
     }
 
-    pub fn secure(&self) -> bool {
-        self.scheme == "wss" || self.scheme == "https"
-    }
-
     /// The `Host:` header value: the port only when it is not the default.
     pub fn authority(&self) -> String {
-        let default = if self.secure() { 443 } else { 80 };
-        if self.port == default { self.host.clone() } else { format!("{}:{}", self.host, self.port) }
+        if self.port == 80 { self.host.clone() } else { format!("{}:{}", self.host, self.port) }
     }
 }
 
-/// A TCP stream, optionally wrapped in TLS.
+/// A TCP stream.
 pub enum Stream {
     Plain(TcpStream),
-    Tls(native_tls::TlsStream<TcpStream>),
 }
 
 impl Stream {
     pub fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
         match self {
             Stream::Plain(s) => s.set_read_timeout(Some(timeout)),
-            Stream::Tls(s) => s.get_ref().set_read_timeout(Some(timeout)),
         }
     }
 }
@@ -75,7 +64,6 @@ impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Stream::Plain(s) => s.read(buf),
-            Stream::Tls(s) => s.read(buf),
         }
     }
 }
@@ -84,14 +72,12 @@ impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Stream::Plain(s) => s.write(buf),
-            Stream::Tls(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Stream::Plain(s) => s.flush(),
-            Stream::Tls(s) => s.flush(),
         }
     }
 }
@@ -140,19 +126,12 @@ fn dial(addr: &str) -> Result<TcpStream, String> {
     Err(format!("{addr}: {last}"))
 }
 
-/// Connects to `url`, TLS when the scheme says so. The stream is left blocking
-/// with no read timeout; callers set the one they want.
+/// Connects to `url`. The stream is left blocking with no read timeout;
+/// callers set the one they want.
 pub fn connect(url: &Url) -> Result<Stream, String> {
     let tcp = dial(&format!("{}:{}", url.host, url.port))?;
     let _ = tcp.set_nodelay(true);
-    if !url.secure() {
-        return Ok(Stream::Plain(tcp));
-    }
-    let tls = native_tls::TlsConnector::builder()
-        .build()
-        .map_err(|e| format!("TLS: {e}"))?;
-    let stream = tls.connect(&url.host, tcp).map_err(|e| format!("TLS to {}: {e}", url.host))?;
-    Ok(Stream::Tls(stream))
+    Ok(Stream::Plain(tcp))
 }
 
 /// `GET url`, read to the end, body only. Handles `Content-Length` and chunked
@@ -248,23 +227,22 @@ mod tests {
 
     #[test]
     fn urls_carry_their_default_port() {
-        let u = Url::parse("wss://node-eu-fr-1.rocknite-studio.com/ws").unwrap();
-        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("node-eu-fr-1.rocknite-studio.com", 443, "/ws"));
-        assert!(u.secure());
-        assert_eq!(u.authority(), "node-eu-fr-1.rocknite-studio.com");
+        let u = Url::parse("ws://relay.lan/ws").unwrap();
+        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("relay.lan", 80, "/ws"));
+        assert_eq!(u.authority(), "relay.lan");
+        assert!(Url::parse("wss://relay.lan/ws").is_err());
     }
 
     #[test]
     fn a_named_port_and_path_survive() {
         let u = Url::parse("ws://127.0.0.1:5001/ws").unwrap();
         assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("127.0.0.1", 5001, "/ws"));
-        assert!(!u.secure());
         assert_eq!(u.authority(), "127.0.0.1:5001");
     }
 
     #[test]
     fn a_url_without_a_path_asks_for_the_root() {
-        assert_eq!(Url::parse("https://example.test").unwrap().path, "/");
+        assert_eq!(Url::parse("http://example.test").unwrap().path, "/");
     }
 
     #[test]

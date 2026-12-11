@@ -7,15 +7,11 @@ This repository is **the mod only**. [Kerosene](https://kerosene.gg), the menu t
 carries the mod's page, is a separate project: nothing here needs its sources,
 and nothing here is part of the emulator.
 
-There is no server of ours. By default the [ROCKNITE](https://online-services.rocknite-studio.com/nodes.json)
-nodes relay each player's packets to the other members of the lobby, which is
-what makes it work behind NAT without anyone hosting anything.
-
-**This fork adds a LAN mode**: the relay can run on one of your own PCs, so a
-group on the same network plays without Internet. It is built into the mod
-(*host a LAN server* in the menu) and also ships as a standalone program,
-**`lanrelay.exe`**, for a PC that is not running the game. See
-[Playing on a LAN](#playing-on-a-lan-without-internet).
+**It is a LAN mod: nothing goes to the Internet.** One PC of your network
+relays each player's packets to the others, either inside its game (*Host a LAN
+server* in the menu) or with the standalone program **`lanrelay.exe`**. There is
+no online service, no account, no TLS. See
+[Playing on a LAN](#playing-on-a-lan).
 
 Inside a lobby one player is the **host**: the one who created it. Its game also
 owns the world the others copy — the clock, the sky and the wanted level — so the
@@ -29,10 +25,10 @@ traffic or the story, which each game simulates from its own save.
    (it comes with Kerosene) must already be in the launcher's `mods` folder.
 2. In game: Kerosene menu > **Addons > Kerosene Multi > Multiplayer**. The mod
    ships **off** (`enabled=0`): switch **On**.
-3. Same network? Use [**Local network**](#playing-on-a-lan-without-internet):
-   one PC hosts, the others join its address, then everybody uses the lobby code.
-4. Otherwise create a **private lobby** (6-character code) or a **public** one
-   (no code, listed) and the others join it from the same page.
+3. One PC hosts: **Host a LAN server on this PC**, then **Create a private
+   lobby** (6-character code) or a **public** one (no code, listed).
+4. The others type the host's address under **Join a LAN server**, then join
+   with the code (or pick the public lobby).
 
 The player who created the lobby is the **host** and says so on the status line;
 the others are `client`s and copy its world. A lobby made by two players who both
@@ -42,16 +38,14 @@ left the code empty is two lobbies: the code is what puts everyone in the same o
 same, and remembers it). **Hold `players_key`** (`alt` by default) to list who is
 there. Any key name works (`tab`, `shift`, `f7`, `p`, `0x12`).
 
-The game must be able to reach the network. If your launcher sandboxes it with
-no network interface, a mod that dials out fails on every address: enable the
-network for the game there.
+The game must be able to use the network. If your launcher sandboxes it with no
+network interface, nothing can connect: enable the network for the game there.
 
-## Playing on a LAN, without Internet
+## Playing on a LAN
 
-The mod speaks the ROCKNITE node protocol itself ([`src/relay.rs`](src/relay.rs)),
-so a lobby can live on one PC of your network and nothing leaves the house. No
-TLS, no account: it is meant for a trusted LAN. Lobbies exist only as long as the
-relay runs.
+A lobby lives on a relay ([`src/relay.rs`](src/relay.rs)) running on one PC of
+your network. It is meant for a trusted LAN: no TLS, no account. Lobbies exist
+only as long as the relay runs.
 
 There are two ways to run that relay. Both listen on **TCP port 7777** and are
 joined the same way.
@@ -77,8 +71,7 @@ New-NetFirewallRule -DisplayName "Kerosene Multi LAN" -Direction Inbound -Protoc
 Kerosene menu > Addons > Kerosene Multi > Multiplayer:
 
 1. Switch **On**.
-2. **Local network (no Internet)** > **Host a LAN server on this PC**. **Your
-   address** shows what the others type, like `192.168.1.20:7777`.
+2. **Network** > **Host a LAN server on this PC**. **Your address** shows what the others type, like `192.168.1.20:7777`.
 3. Back on the Multiplayer page: **Create a private lobby**. A 6-character code
    appears.
 
@@ -97,12 +90,12 @@ the same PC and the same port.
 ### 3. Join (every other PC)
 
 1. Switch **On**.
-2. **Local network (no Internet)** > **Join a LAN server** = the address above.
+2. **Network** > **Join a LAN server** = the address above.
    The port 7777 is assumed when you type only the IP.
 3. Multiplayer page > **Join with a code** = the host's code.
 
-**Use the Internet instead** forgets the LAN server. **Network** shows which of
-the two the mod plays on.
+**Server** shows the relay the mod plays on right now; emptying **Join a LAN
+server** forgets it.
 
 ### Settings
 
@@ -110,10 +103,9 @@ The same things live in `Multi/settings.ini`:
 
 | Key | Meaning |
 |---|---|
-| `lan_host=192.168.1.20:7777` | The relay to use. Empty: the Internet nodes. |
+| `lan_host=192.168.1.20:7777` | The relay to play on. Empty: none, nothing is dialled. |
 | `lan_serve=1` | Run the relay inside this game. |
 | `lan_port=7777` | Port of that relay (1024 and up). |
-| `nodes_url=http://192.168.1.20:7777/nodes.json` | The long way of `lan_host`. |
 
 ### If a client lags
 
@@ -156,10 +148,11 @@ the status line and the player list are all it draws in the game.
 | `On` | The switch. Off: nothing is sent, no ped is drawn. It is `enabled=` in the file, so it survives a restart. |
 | `Status line` | Hides the line at the top of the screen (the same as `F8`), and remembers it. |
 | `Name` | Your name, as the others see it. Changing it disconnects you from the lobby and dials **that same lobby** again under the new name — by its code if it is private, by its id if it is public. If the lobby no longer exists (host gone, last player left, admin deleted it), it does **not** make a new one: you stay offline until you pick a lobby. |
+| `Host a LAN server on this PC`, `Your address`, `Join a LAN server`, `Server` | The network: see [Playing on a LAN](#playing-on-a-lan). |
 | `Create a private lobby` | A lobby of your own with a 6-character code, shown at the top of the screen. |
 | `Create a public lobby` | A lobby of your own, listed for everyone: no code. |
 | `Join with a code` | Type a private lobby's 6 characters. |
-| `Public lobbies` | A page of its own: id, players, full or open, class. `Refresh` asks the nodes again, and the list keeps itself fresh while Kerosene's menu is open (the service publishes it with a 30 s ttl). Picking a row joins it on the node that hosts it. |
+| `Public lobbies` | A page of its own: id, players, full or open, class. `Refresh` asks the relay again, and the list keeps itself fresh while Kerosene's menu is open (the service publishes it with a 30 s ttl). Picking a row joins it on the node that hosts it. |
 | `Leave` | Leave the lobby and stay out until you pick another. |
 | `State`, `Players` | What the mod is doing, and who is in it, live. |
 
@@ -306,7 +299,7 @@ that path is unavailable, so a build where it works needs none of it.
 
 | File | |
 |---|---|
-| [`src/netio.rs`](src/netio.rs) | URLs, `native-tls` streams (SChannel on Windows), one HTTP GET |
+| [`src/netio.rs`](src/netio.rs) | URLs, plain TCP streams, one HTTP GET |
 | [`src/ws.rs`](src/ws.rs) | WebSocket client that buffers partial frames: the mod polls, it never blocks |
 | [`src/net.rs`](src/net.rs) | node list, `hello`, `create_lobby`/`join`, `relay`, ping, reconnect with backoff |
 | [`src/proto.rs`](src/proto.rs) | the envelopes and our packet (`{"t":"s","n":…,"p":[…],"h":…,"hp":…,"a":…,"r":"host","w":{"tm":[21,40],"wt":…,"wl":3}}`) |
@@ -324,19 +317,17 @@ the thread does everything else.
 
 ## Limits
 
-- A lobby is local to one node: everyone must be on the same node, which the
-  node list handles by picking the quietest one. `node_id=` pins one.
+- A lobby lives on one relay: everyone must use the same `lan_host`. It ends
+  with the relay.
 - A private lobby's code is a secret of six characters, and only the creator
-  needs to share it. A public one has no code: the service lists it
-  (`GET /v1/online/lobbies`) and it is joined by its id, on the node the list
-  names. The list is a few seconds behind: a lobby made now appears shortly.
+  needs to share it. A public one has no code: the relay lists it
+  (`GET /v1/online/lobbies`) and it is joined by its id. The list is a few
+  seconds behind: a lobby made now appears shortly.
 - The menu takes the keyboard while it is open: the game does not walk, drive
   or fire on the keys it reads, and it keeps them until the keys that closed it
   are released. Kerosene's own menu blocks input the same way.
 - The status line and the player list are drawn by ViceHook, over Kerosene's
   menu when it is open, which is harmless.
-- The default `game_id` is `america`, the product the node list carries for this
-  mod. A node that still only knows `gta-vi` will not take it.
 
 ## Verification note
 

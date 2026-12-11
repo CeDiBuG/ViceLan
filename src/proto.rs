@@ -1,4 +1,4 @@
-//! The ROCKNITE ONLINE wire protocol, as `online-api.md` documents it.
+//! The wire protocol between the mod and a LAN relay ([`crate::relay`]).
 //!
 //! Everything with a node is one JSON envelope `{v, op, payload}`; the gameplay
 //! payload inside `relay` is opaque to the node and ours to define.
@@ -133,12 +133,6 @@ pub struct Node {
     #[serde(default)]
     pub region: String,
     #[serde(default)]
-    pub games: Vec<String>,
-    #[serde(default)]
-    pub lobby_classes: Vec<String>,
-    #[serde(default)]
-    pub trust: String,
-    #[serde(default)]
     pub max_players: u32,
     #[serde(default)]
     pub current_players: u32,
@@ -149,23 +143,7 @@ pub struct Node {
 }
 
 impl Node {
-    /// The node takes this game: either it names it, or it is a `generic` node.
-    pub fn accepts(&self, game_id: &str) -> bool {
-        self.names_game(game_id) || self.games.iter().any(|g| g == "generic")
-    }
-
-    /// The node lists this game by name, so it is the one that hosts its
-    /// lobbies; a `generic` node only takes it for games it knows nothing of.
-    pub fn names_game(&self, game_id: &str) -> bool {
-        self.games.iter().any(|g| g == game_id)
-    }
-
-    /// The node hosts the anonymous lobby class we land in.
-    pub fn takes_anonymous(&self) -> bool {
-        self.lobby_classes.iter().any(|c| c == "crack")
-    }
-
-    /// `wss://host` becomes `wss://host/ws`; a node that names a path keeps it.
+    /// `ws://host:port` becomes `ws://host:port/ws`; a node that names a path keeps it.
     pub fn ws_url(&self) -> String {
         let base = self.url.trim_end_matches('/');
         format!("{base}/ws")
@@ -444,40 +422,21 @@ mod tests {
 
     #[test]
     fn a_node_names_the_socket_to_open() {
-        let node = Node { url: "wss://node-eu-fr-1.rocknite-studio.com".into(), ..Node::default() };
-        assert_eq!(node.ws_url(), "wss://node-eu-fr-1.rocknite-studio.com/ws");
-        let node = Node { url: "wss://example.test/base/".into(), ..Node::default() };
-        assert_eq!(node.ws_url(), "wss://example.test/base/ws");
+        let node = Node { url: "ws://192.168.1.20:7777".into(), ..Node::default() };
+        assert_eq!(node.ws_url(), "ws://192.168.1.20:7777/ws");
+        let node = Node { url: "ws://example.test/base/".into(), ..Node::default() };
+        assert_eq!(node.ws_url(), "ws://example.test/base/ws");
     }
 
     #[test]
-    fn generic_nodes_take_any_game() {
-        let node = Node { games: vec!["generic".into()], ..Node::default() };
-        assert!(node.accepts("gta-vi"));
-        let node = Node { games: vec!["other".into()], ..Node::default() };
-        assert!(!node.accepts("gta-vi"));
-    }
-
-    #[test]
-    fn a_generic_node_does_not_name_the_game() {
-        let node = Node { games: vec!["generic".into()], ..Node::default() };
-        assert!(node.accepts("gta-vi"));
-        assert!(!node.names_game("gta-vi"));
-        let node = Node { games: vec!["generic".into(), "gta-vi".into()], ..Node::default() };
-        assert!(node.names_game("gta-vi"));
-    }
-
-    #[test]
-    fn the_nodes_list_of_the_service_parses() {
+    fn the_nodes_list_of_the_relay_parses() {
         let text = r#"{"success":true,"data":{"generated_at":1,"ttl":30,"nodes":[
-            {"id":"rs-eu-fr-two","name":"ROCKNITE EU-FR 2","url":"wss://node-eu-fr-2.rocknite-studio.com",
-             "region":"eu-fr","games":["generic","gta-vi"],"lobby_classes":["official","crack"],
-             "trust":"official","max_players":64,"current_players":0,"version":24,"ttl":30}]}}"#;
+            {"id":"lan-1","name":"LAN relay","url":"ws://192.168.1.20:7777",
+             "region":"lan","max_players":64,"current_players":0,"version":1,"ttl":30}]}}"#;
         let parsed: NodesResponse = serde_json::from_str(text).unwrap();
         let nodes = parsed.data.unwrap();
         assert_eq!(nodes.nodes.len(), 1);
-        assert!(nodes.nodes[0].accepts("gta-vi"));
-        assert!(nodes.nodes[0].takes_anonymous());
+        assert_eq!(nodes.nodes[0].id, "lan-1");
     }
 
     #[test]
@@ -513,13 +472,13 @@ mod tests {
     fn the_public_lobby_list_parses() {
         let text = r#"{"success":true,"data":{"game_id":"america","node_id":null,
             "generated_at":1796813323,"ttl":30,"lobbies":[
-            {"lobby_id":"public::1bb4","node_id":"rs-eu-fr-one","game_id":"america","class":"crack",
-             "status":"waiting","players":1,"max_players":8,"full":false,"region":"eu-fr","version":1}]}}"#;
+            {"lobby_id":"public::1bb4","node_id":"lan-1","game_id":"america","class":"crack",
+             "status":"waiting","players":1,"max_players":8,"full":false,"region":"lan","version":1}]}}"#;
         let parsed: LobbiesResponse = serde_json::from_str(text).unwrap();
         let list = parsed.data.unwrap().lobbies;
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].lobby_id, "public::1bb4");
-        assert_eq!(list[0].node_id, "rs-eu-fr-one");
+        assert_eq!(list[0].node_id, "lan-1");
         assert_eq!((list[0].players, list[0].max_players), (1, 8));
         assert!(!list[0].full);
         // An empty list is a list, not an error.

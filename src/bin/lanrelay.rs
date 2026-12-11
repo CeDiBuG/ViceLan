@@ -32,9 +32,9 @@ fn main() {
     }
     match relay::local_ip() {
         Some(ip) => {
-            println!("lanrelay: on every PC, in the game: Addons > Kerosene Multi > Local network,");
+            println!("lanrelay: on every PC, in the game: Addons > Kerosene Multi > Multiplayer,");
             println!("          \"Join a LAN server\" = {ip}:{port}");
-            println!("          (or nodes_url=http://{ip}:{port}/nodes.json in Multi/settings.ini)");
+            println!("          (or lan_host={ip}:{port} in Multi/settings.ini)");
         }
         None => println!("lanrelay: find this PC's IP with `ipconfig`; the address to join is <IP>:{port}"),
     }

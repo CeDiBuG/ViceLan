@@ -142,7 +142,7 @@ impl Want {
                 live.save(&cfg);
                 shared.bump_epoch();
                 (log)(&if host.is_empty() {
-                    "multi: using the Internet nodes".to_string()
+                    "multi: no LAN server set".to_string()
                 } else {
                     format!("multi: using the LAN relay at {host}")
                 });
@@ -316,7 +316,7 @@ fn lan_server(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     }
 }
 
-/// The node list, as the public service publishes it.
+/// The node list the LAN relay publishes.
 pub fn fetch_nodes(url: &str) -> Result<Vec<Node>, String> {
     let url = Url::parse(url)?;
     let text = netio::http_get(&url).map_err(|e| format!("the node list: {e}"))?;
@@ -332,34 +332,13 @@ pub fn fetch_nodes(url: &str) -> Result<Vec<Node>, String> {
     Ok(data.nodes)
 }
 
-/// Every node worth dialling, best first: the configured one alone, else the
-/// official nodes from the one that names this game and carries the fewest
-/// players.  Order matters: a lobby lives on the node that made it.
-pub fn pick_all<'a>(nodes: &'a [Node], cfg: &Config) -> Result<Vec<&'a Node>, String> {
-    let usable: Vec<&Node> = nodes
-        .iter()
-        .filter(|n| n.accepts(&cfg.game_id) && n.takes_anonymous())
-        .collect();
-    if usable.is_empty() {
-        return Err(format!("no node takes {} with an anonymous lobby", cfg.game_id));
+/// The nodes worth dialling, quietest first.  A LAN relay publishes one.
+pub fn pick_all<'a>(nodes: &'a [Node], _cfg: &Config) -> Result<Vec<&'a Node>, String> {
+    let mut ordered: Vec<&Node> = nodes.iter().collect();
+    if ordered.is_empty() {
+        return Err("the relay lists no node".into());
     }
-    if !cfg.node_id.is_empty() {
-        let node = usable
-            .into_iter()
-            .find(|n| n.id.eq_ignore_ascii_case(&cfg.node_id))
-            .ok_or_else(|| format!("node {} is not in the list", cfg.node_id))?;
-        return Ok(vec![node]);
-    }
-    let mut ordered = usable;
-    ordered.sort_by_key(|n| {
-        (
-            u8::from(n.trust != "official"),
-            u8::from(!n.names_game(&cfg.game_id)),
-            n.current_players,
-            u8::from(!n.region.starts_with("eu")),
-            n.id.clone(),
-        )
-    });
+    ordered.sort_by_key(|n| (n.current_players, n.id.clone()));
     Ok(ordered)
 }
 
@@ -378,7 +357,10 @@ fn session(
     log: &Log,
     epoch: u64,
 ) -> Result<(), String> {
-    let nodes = fetch_nodes(&cfg.nodes_url_effective())?;
+    let Some(nodes_url) = cfg.relay_url() else {
+        return Err("no LAN server: Addons > Kerosene Multi > Multiplayer > Join a LAN server".into());
+    };
+    let nodes = fetch_nodes(&nodes_url)?;
     let version = live.version();
     let mut order = pick_all(&nodes, cfg)?;
     // A public lobby lives on the node the list named: try that one first.
@@ -675,7 +657,7 @@ fn enter_lobby(ws: &mut Ws, cfg: &Config, target: &Target) -> Result<Entered, St
 }
 
 fn create_lobby(ws: &mut Ws, mut payload: Value, public: bool) -> Result<Entered, String> {
-    // `public` is what makes the service list it; without it the node makes a
+    // `public` is what makes the relay list it; without it the node makes a
     // private lobby and hands back a 6-character code.
     if public {
         payload["public"] = Value::Bool(true);
@@ -715,7 +697,7 @@ fn answered(payload: &Value, lobby: String, code: String, created: bool) -> Ente
 
 // ---- The public lobby list ------------------------------------------------
 //
-// MAIN publishes it, not a node: `GET <main>/v1/online/lobbies?game_id=…`.  A
+// The relay publishes it: `GET <relay>/v1/online/lobbies?game_id=…`.  A
 // private lobby is never in it; a `"public": true` one is, and is joined by its
 // `lobby_id` on the node the list names.
 
@@ -752,7 +734,7 @@ fn as_room(lobby: Lobby) -> Room {
     }
 }
 
-/// Keeps the list warm while the page shows it, and only then: MAIN publishes
+/// Keeps the list warm while the page shows it, and only then: the relay publishes
 /// it with a 30 s ttl, so a fetch every few seconds is enough.
 fn listing(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     loop {
@@ -760,7 +742,12 @@ fn listing(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
             let fresh = shared.rooms().at.is_none_or(|at| at.elapsed() > Duration::from_secs(3));
             if fresh {
                 let cfg = live.config();
-                let url = lobbies_url(&cfg.nodes_url_effective(), &cfg.game_id);
+                let Some(nodes_url) = cfg.relay_url() else {
+                    shared.set_rooms(Vec::new(), "no LAN server set".into());
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                };
+                let url = lobbies_url(&nodes_url, &cfg.game_id);
                 match fetch_lobbies(&url) {
                     Ok(list) => shared.set_rooms(list, String::new()),
                     Err(why) => {
@@ -775,7 +762,7 @@ fn listing(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     }
 }
 
-/// The service no longer has that lobby: a rejoin after a rename stops here
+/// The relay no longer has that lobby: a rejoin after a rename stops here
 /// rather than making a new one in its place.
 fn lobbies_gone(why: &str) -> bool {
     why.contains("lobby_not_found") || why.starts_with("no node knows lobby")
@@ -1023,12 +1010,12 @@ mod tests {
     #[test]
     fn the_lobby_list_lives_beside_the_node_list() {
         assert_eq!(
-            lobbies_url("https://online-services.rocknite-studio.com/nodes.json", "america"),
-            "https://online-services.rocknite-studio.com/v1/online/lobbies?game_id=america"
+            lobbies_url("http://192.168.1.20:7777/nodes.json", "america"),
+            "http://192.168.1.20:7777/v1/online/lobbies?game_id=america"
         );
         assert_eq!(
-            lobbies_url("https://example.test/base/", "america"),
-            "https://example.test/base/v1/online/lobbies?game_id=america"
+            lobbies_url("http://example.test/base/", "america"),
+            "http://example.test/base/v1/online/lobbies?game_id=america"
         );
     }
 
@@ -1059,58 +1046,31 @@ mod tests {
         assert!(!lobbies_gone("the node closed the connection"));
     }
 
-    fn node(id: &str, trust: &str, players: u32, region: &str) -> Node {
+    fn node(id: &str, players: u32) -> Node {
         Node {
             id: id.into(),
-            url: format!("wss://{id}.test"),
-            games: vec![Config::default().game_id],
-            lobby_classes: vec!["crack".into()],
-            trust: trust.into(),
+            url: format!("ws://{id}.test"),
             current_players: players,
-            region: region.into(),
             ..Node::default()
         }
     }
 
     #[test]
-    fn an_official_quiet_node_wins() {
-        let nodes = vec![node("busy", "official", 40, "eu-fr"), node("quiet", "official", 0, "us")];
-        let cfg = Config::default();
-        assert_eq!(pick(&nodes, &cfg).unwrap().id, "quiet");
+    fn the_quietest_node_comes_first() {
+        let nodes = vec![node("busy", 40), node("quiet", 0)];
+        assert_eq!(pick(&nodes, &Config::default()).unwrap().id, "quiet");
     }
 
     #[test]
-    fn a_named_node_is_honoured() {
-        let nodes = vec![node("a", "official", 0, "eu"), node("b", "official", 9, "eu")];
-        let cfg = Config { node_id: "b".into(), ..Config::default() };
-        assert_eq!(pick(&nodes, &cfg).unwrap().id, "b");
-    }
-
-    #[test]
-    fn a_node_that_takes_no_anonymous_player_is_skipped() {
-        let mut n = node("closed", "official", 0, "eu");
-        n.lobby_classes.clear();
-        let nodes = vec![n, node("open", "official", 50, "eu")];
-        assert_eq!(pick(&nodes, &Config::default()).unwrap().id, "open");
-    }
-
-    #[test]
-    fn the_node_that_names_the_game_wins_even_if_it_is_busier() {
-        let mut generic = node("generic", "official", 0, "eu-fr");
-        generic.games = vec!["generic".into()];
-        let nodes = vec![generic, node("named", "official", 12, "eu-fr")];
-        assert_eq!(pick(&nodes, &Config::default()).unwrap().id, "named");
-    }
-
-    #[test]
-    fn every_usable_node_is_offered_as_a_place_to_look() {
-        let nodes = vec![node("a", "official", 5, "eu"), node("b", "official", 1, "us")];
+    fn every_node_is_offered_as_a_place_to_look() {
+        let nodes = vec![node("a", 5), node("b", 1)];
         let order: Vec<&str> = pick_all(&nodes, &Config::default())
             .unwrap()
             .into_iter()
             .map(|n| n.id.as_str())
             .collect();
         assert_eq!(order, vec!["b", "a"]);
+        assert!(pick_all(&[], &Config::default()).is_err());
     }
 
     #[test]

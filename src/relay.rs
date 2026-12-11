@@ -1,6 +1,5 @@
-//! A relay node for a local network: the part of the ROCKNITE service the mod
-//! talks to, so a lobby can live on one PC of the LAN and nothing leaves the
-//! house.
+//! The relay of a local network: the node the mod talks to, so a lobby lives on
+//! one PC of the LAN and nothing leaves the house.
 //!
 //! One port serves everything the mod asks for:
 //!
@@ -9,7 +8,7 @@
 //! * `GET /ws` (upgrade)          the WebSocket: hello, create_lobby, join,
 //!                                relay, ping -- the envelopes of [`crate::proto`]
 //!
-//! It runs inside the game (Addons > Kerosene Multi > Local network > Host a
+//! It runs inside the game (Addons > Kerosene Multi > Multiplayer > Host a
 //! LAN server) or on its own as the `lanrelay` binary.  The node's address in
 //! the list is the `Host:` the client used to reach it, so there is no IP to
 //! configure.  No TLS and no accounts: it is meant for a trusted LAN.
@@ -221,9 +220,6 @@ fn serve_one(mut stream: TcpStream, hub: &Shared, peer: &str) -> Result<(), Stri
                         "name": "LAN relay",
                         "url": format!("ws://{host}"),
                         "region": "lan",
-                        "games": ["generic", "america", "gta-vi"],
-                        "lobby_classes": ["official", "crack"],
-                        "trust": "official",
                         "max_players": 64,
                         "current_players": players,
                         "version": 1,
@@ -247,7 +243,7 @@ fn serve_one(mut stream: TcpStream, hub: &Shared, peer: &str) -> Result<(), Stri
                         "lobby_id": l.id,
                         "node_id": NODE_ID,
                         "game_id": game,
-                        "class": "crack",
+                        "class": "lan",
                         "status": if l.players.len() >= l.max { "full" } else { "waiting" },
                         "players": l.players.len(),
                         "max_players": l.max,
@@ -542,5 +538,74 @@ fn leave(hub: &Shared, session: &mut Session) {
         for other in others {
             say(&other, "player_left", json!({ "player": gone }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netio::Url;
+    use crate::proto::{self, Message};
+    use crate::ws::{Event, Ws};
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn next(ws: &mut Ws, op: &str) -> Message {
+        for _ in 0..200 {
+            if let Some(Event::Text(text)) = ws.next(Duration::from_millis(50)).unwrap() {
+                let m = Message::parse(&text).unwrap();
+                if m.op == op {
+                    return m;
+                }
+            }
+        }
+        panic!("no {op}");
+    }
+
+    #[test]
+    fn two_clients_make_and_join_a_lobby_and_hear_each_other() {
+        let port = free_port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let log: Log = Arc::new(|_| {});
+        let server = std::thread::spawn(move || serve(port, flag, log));
+        std::thread::sleep(Duration::from_millis(300));
+
+        let nodes = crate::net::fetch_nodes(&format!("http://127.0.0.1:{port}/nodes.json")).unwrap();
+        assert_eq!(nodes.len(), 1);
+        let url = Url::parse(&nodes[0].ws_url()).unwrap();
+
+        let mut host = Ws::connect(&url).unwrap();
+        host.send_text(&proto::envelope("hello", json!({"game_id": "america"}))).unwrap();
+        assert_eq!(next(&mut host, "hello_ack").text("node_id"), nodes[0].id);
+        host.send_text(&proto::envelope("create_lobby", json!({"username": "host"}))).unwrap();
+        let made = next(&mut host, "lobby_created");
+        let code = made.text("code");
+        assert_eq!(code.len(), 6);
+        let lobby = made.text("lobby_id");
+
+        let mut guest = Ws::connect(&url).unwrap();
+        guest.send_text(&proto::envelope("join", json!({"code": code, "username": "guest"}))).unwrap();
+        assert_eq!(next(&mut guest, "lobby_info").text("lobby_id"), lobby);
+        assert_eq!(next(&mut host, "player_joined").payload["player"]["username"], "guest");
+
+        guest
+            .send_text(&proto::envelope("relay", json!({"lobby_id": lobby, "data": {"t": "s", "n": "guest"}})))
+            .unwrap();
+        let heard = next(&mut host, "data_relay");
+        assert_eq!(heard.payload["data"]["n"], "guest");
+
+        let lobbies = crate::net::fetch_lobbies(&format!("http://127.0.0.1:{port}/v1/online/lobbies?game_id=america"))
+            .unwrap();
+        assert!(lobbies.is_empty(), "a private lobby is not listed");
+
+        guest.send_text(&proto::envelope("join", json!({"code": "ZZZZZZ"}))).unwrap();
+        let none = next(&mut guest, "error");
+        assert_eq!(none.error().map(|e| e.0), Some("lobby_not_found"));
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap().unwrap();
     }
 }

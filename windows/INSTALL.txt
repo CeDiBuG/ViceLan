@@ -10,19 +10,17 @@ Play GTA VI co-op with friends on the same network. No Internet needed.
 
 2. Start the game with the same version of this mod on every PC.
 
-3. On the PC that hosts:
-     Kerosene menu > Addons > Kerosene Multi > Multiplayer
-       - turn "On" on
-     > Local network (no Internet)
-       - turn "Host a LAN server on this PC" on; note "Your address"
-     back on the Multiplayer page: "Create a private lobby" -> a 6-character code.
+3. On the PC that hosts (Kerosene menu > Addons > Kerosene Multi > Multiplayer):
+     - turn "On" on
+     - turn "Host a LAN server on this PC" on; note "Your address"
+     - "Create a private lobby" -> a 6-character code.
    Windows may ask to let the game through its firewall: allow it on Private
    networks.
 
-4. On the other PCs:
-     Multiplayer: turn "On" on
-     > Local network: "Join a LAN server" = the host's address (e.g. 192.168.1.20)
-     back on Multiplayer: "Join with a code" = the host's code.
+4. On the other PCs (same page):
+     - turn "On" on
+     - "Join a LAN server" = the host's address (e.g. 192.168.1.20)
+     - "Join with a code" = the host's code.
 
 No game on the host PC? Run lanrelay.exe there instead, and use the address it prints.
 

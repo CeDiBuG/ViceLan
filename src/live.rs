@@ -197,7 +197,7 @@ mod tests {
         let connected = Status {
             enabled: true,
             connected: true,
-            node: "ROCKNITE EU-FR 1".into(),
+            node: "LAN relay".into(),
             code: "ABC234".into(),
             role: "host".into(),
             ping_ms: 48,
@@ -208,7 +208,7 @@ mod tests {
         let text = std::fs::read_to_string(&status).unwrap();
         assert!(text.contains("state=connected\n"));
         assert!(text.contains("role=host\n"));
-        assert!(text.contains("node=ROCKNITE EU-FR 1\n"));
+        assert!(text.contains("node=LAN relay\n"));
         assert!(text.contains("code=ABC234\n"));
         assert!(text.contains("players=2\n"));
         assert!(text.contains("ping=48\n"));

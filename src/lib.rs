@@ -1,18 +1,19 @@
 //! # Kerosene Multi
 //!
 //! Multiplayer for America on ViceHook: every player runs this mod, is the only
-//! authority on their own ped, and the ROCKNITE nodes relay the state packets
-//! between the members of a lobby. There is no host and no server of ours.
+//! authority on their own ped, and a relay on the local network passes the
+//! state packets between the members of a lobby ([`relay`], run inside the game
+//! of the player who hosts, or as `lanrelay.exe`).
 //!
 //! The crate is two halves that never block each other:
 //!
 //! * [`net`] runs on a thread of its own: node list, WebSocket, lobby, relay,
-//!   reconnection. It needs a TLS stack and the system clock, nothing else.
+//!   reconnection. It needs sockets and the system clock, nothing else.
 //! * [`game`] runs inside the game's script fiber (ViceHook), reads the local
 //!   player, draws the remote ones, and writes what it sees into [`share`].
 //!
-//! [`netio`] and [`ws`] are the network plumbing (`native-tls` plus a small
-//! WebSocket client), [`proto`] is the ROCKNITE protocol, [`config`] the
+//! [`netio`] and [`ws`] are the network plumbing (plain TCP plus a small
+//! WebSocket client), [`proto`] is the relay's protocol, [`config`] the
 //! `Multi/settings.ini` file, [`live`] the settings and status files the Addons
 //! page shares with the mod, [`entities`] the neighbourhood the host replicates,
 //! and [`model`] the game's model keys.
