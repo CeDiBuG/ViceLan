@@ -18,7 +18,7 @@ the others copy.
 - Two PCs or more on the same local network (same box, same Wi-Fi, or a LAN
   cable). No Internet connection is needed.
 - The same version of ViceLAN on every PC: download the zip from the
-  [Releases](https://github.com/CeDiBuG/Kerosene-lan-multiplayer/releases) page.
+  [Releases](https://github.com/CeDiBuG/vicelan/releases) page.
 
 ## Quick start
 
@@ -228,7 +228,7 @@ lobby, player joining or leaving, and error.
 ViceHook. Pas d'Internet, pas de compte.
 
 1. **Installer** sur chaque PC, jeu fermé : décompresser le zip des
-   [Releases](https://github.com/CeDiBuG/Kerosene-lan-multiplayer/releases), puis
+   [Releases](https://github.com/CeDiBuG/vicelan/releases), puis
    dans PowerShell, dans ce dossier : `.\install.ps1`
    (ou `.\install.ps1 -Mods "J:\chemin\vers\launcher\mods"`).
 2. **Héberger** (un seul PC) : **F7**, onglet **HOST**, **HOST A GAME**. Le menu
@@ -247,7 +247,8 @@ Si un PC rame : **F7 > OPTIONS**, baisser « Peds and cars shared » ou couper
 
 ## Credits and licence
 
-ViceLAN is a fork of **Kerosene Multi** by Satanas1275, under the same licence.
+ViceLAN is a fork of [**Kerosene Multi**](https://github.com/Satanas1275/Kerosene-multiplayer)
+by Satanas1275 and its contributors, under the same licence.
 This fork replaced its online service with a server on the local network,
 replaced its menu with the mod's own, and added per-player models.
 
