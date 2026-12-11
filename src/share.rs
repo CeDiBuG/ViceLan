@@ -51,7 +51,7 @@ pub struct Peer {
     pub model: u64,
 }
 
-/// What the HUD says, and what `multiprobe` prints.
+/// What the HUD says.
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     /// The Multiplayer tab's switch: off means nothing is sent.

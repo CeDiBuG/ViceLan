@@ -23,48 +23,28 @@ police and the time of day are the same on every screen. Each client stays the
 only authority on its own ped; nobody is authoritative on the pedestrians, the
 traffic or the story, which each game simulates from its own save.
 
-## Playing
+## Quick start
 
-1. `./install.sh` builds and installs `Multi.asi` + `Multi/settings.ini` in the
-   prefix's mods folder (`%LOCALAPPDATA%\victory\mods`).
-2. In game, open Kerosene's menu, then **Addons > Kerosene Multi >
-   Multiplayer**: that is the mod's page. The mod ships **off** (`enabled=0`),
-   so nothing is dialed out until that switch is on.
-3. Create a **private lobby** from that page: it shows its 6-character code
-   (top of the screen, and `ViceHook.log`). Or create a **public** one, which
-   has no code and appears in everyone's lobby list.
-4. The others join it from the same page — `Join with a code`, or `Public
-   lobbies` for the listed ones.
+1. Install the mod ([below](#install-on-windows)); `ViceHook.dll`
+   (it comes with Kerosene) must already be in the launcher's `mods` folder.
+2. In game: Kerosene menu > **Addons > Kerosene Multi > Multiplayer**. The mod
+   ships **off** (`enabled=0`): switch **On**.
+3. Same network? Use [**Local network**](#playing-on-a-lan-without-internet):
+   one PC hosts, the others join its address, then everybody uses the lobby code.
+4. Otherwise create a **private lobby** (6-character code) or a **public** one
+   (no code, listed) and the others join it from the same page.
 
 The player who created the lobby is the **host** and says so on the status line;
 the others are `client`s and copy its world. A lobby made by two players who both
-left the code empty is two lobbies: the code is what puts everyone in the same
-one.
-
-Prerequisites: ViceHook.dll already installed in that mods folder (it comes
-with Kerosene), a Rust toolchain with the `x86_64-pc-windows-msvc` target, and
-an MSVC SDK for `lld-link` — taken from `$KM_MSVC_SYSROOT`, or from the
-emulator's `deps/msvc`, two directories up when this checkout sits in its
-`apps/` (or beside it, standalone). The prefix is `$WINEPREFIX` or
-`--prefix DIR`: for the emulator in `VIctory-xmem-kerosene/`, that is
-`--prefix local/prefix`.
-
-No account is needed. A player without one is placed in the node's `crack`
-lobby — the protocol's anonymous class — and that is what the mod joins. The
-node list carries `america` (the product id this mod asks for; `gta-vi` was the
-one it used before), so the id is the plain string.
-
-The game itself has to reach the network. The VIctory launcher starts it in a
-network namespace with no interface — nothing it loads can dial out — so a mod
-that does fails on every address, IPv4 included. Set `VICTORY_NET=1` in the
-emulator's `run.conf` (or run `VICTORY_NET=1 ./run.sh play` once).
+left the code empty is two lobbies: the code is what puts everyone in the same one.
 
 `F8` shows and hides the status line (the page's `Status line` row does the
-same, and remembers it). It sits at the top centre, in a box of a fixed width,
-and says what matters at a glance: the lobby code, how many players are in it,
-whether you are the host or a client, and the node. **Hold `players_key`** —
-`alt` by default — to list who is there; let go and the list goes away again.
-Any key name works (`tab`, `shift`, `f7`, `p`, `0x12`).
+same, and remembers it). **Hold `players_key`** (`alt` by default) to list who is
+there. Any key name works (`tab`, `shift`, `f7`, `p`, `0x12`).
+
+The game must be able to reach the network. If your launcher sandboxes it with
+no network interface, a mod that dials out fails on every address: enable the
+network for the game there.
 
 ## Playing on a LAN, without Internet
 
@@ -141,7 +121,7 @@ The host's street is the usual cause: lower `ent_max` (peds and cars handed out,
 default 8) or set `entities=0`. `ViceHook.log` has a `load: N passes a second`
 line every ten seconds that shows it.
 
-## Install on Windows, no Wine
+## Install on Windows
 
 ```powershell
 .\windows\build.ps1                 # -> dist\KeroseneMulti-<version>.zip
@@ -186,36 +166,12 @@ the status line and the player list are all it draws in the game.
 Kerosene keeps the keyboard while its menu is up, so the game does not walk,
 drive or fire behind it; the mod itself never takes the keys any more.
 
-## Giving it to someone else
+## Settings and menu files
 
-The mod is **one file**: `Multi.asi` — the release build
-(`target/x86_64-pc-windows-msvc/release/kerosene_multi.dll`), copied under that
-name — plus `Multi/settings.ini` beside it. There is no separate `.dll` to hand
-over: the `.dll` and the `.asi` are the same file, and ViceHook loads plugins by
-extension.
-
-What they need besides that:
-
-- `ViceHook.dll` in the same `%LOCALAPPDATA%\victory\mods` (it comes with
-  Kerosene, and the mod does nothing without it), with the game running through
-  the VIctory launcher;
-- a game that can dial out: `VICTORY_NET=1` in the emulator's `run.conf` (see
-  above; the sandbox has no network interface otherwise);
-- your 6-character code in `lobby_code=`.
-
-Nothing to build on their side, and no account.
-
-## Addon, not a patch
-
-The mod used to patch a **Multiplayer** page into Kerosene's own sources
-(`Kerosene/src/multi.cpp`). Kerosene 0.10 dropped that page and grew an addon
-API, so the mod is a plain addon now: nothing of Kerosene is edited, and a
-Kerosene update no longer takes the page away.
-
-The two still share no memory. The page writes `Multi/settings.ini`, which is
-re-read here once a second (a change drops the session and redials with it), and
-it reads `Multi/status.ini`, which the mod rewrites once a second. Editing
-either file by hand does the same thing.
+The Addons page writes `Multi/settings.ini`, which the mod re-reads once a
+second (a change drops the session and redials with it), and reads
+`Multi/status.ini`, which the mod rewrites once a second. Editing either file by
+hand does the same thing.
 
 ## What it syncs
 
@@ -359,77 +315,12 @@ that path is unavailable, so a build where it works needs none of it.
 | [`src/addon.rs`](src/addon.rs) | Kerosene's addon page (API 1.1): its rows turn into the same `Command`s |
 | [`src/live.rs`](src/live.rs) | `Multi/settings.ini` and `Multi/status.ini`, re-read and rewritten while the game runs |
 | [`src/game.rs`](src/game.rs) | ViceHook's exports (resolved with `GetProcAddress`), the fiber, the puppets, the HUD |
-| [`src/bin/multiprobe.rs`](src/bin/multiprobe.rs) | the network half without the game |
+| [`src/relay.rs`](src/relay.rs) | the LAN relay: node list, lobbies and relay on one TCP port |
+| [`src/bin/lanrelay.rs`](src/bin/lanrelay.rs) | that relay as a program of its own (`lanrelay.exe`) |
 
 The network thread never calls a native and the script fiber never blocks: the
 fiber writes the local ped into `Shared` once a frame and reads the peers back,
 the thread does everything else.
-
-## Testing it without the game
-
-```sh
-cargo test                        # protocol, framing, hashing, settings
-cargo run --bin multiprobe -- --create --seconds 30
-cargo run --bin multiprobe -- --join ABC234 --seconds 30
-cargo run --bin multiprobe -- --join ABC234 --bot
-cargo run --bin synccheck -- --join ABC234
-
-./test-lobby.sh                   # a lobby of its own: it prints the code
-./test-lobby.sh ABC234            # or joins the game's lobby as a bot
-./install.sh --check ABC234       # what the host's packets hold, and what not
-```
-
-`test-lobby.sh` is the one-game test without a command to remember: it builds
-`multiprobe` and leaves a lobby up for a day, printing the code to type in the
-page under Addons > Kerosene Multi.  A `bot` ped then circles your player once you are
-in, and the script prints every packet it receives.
-
-`multiprobe` is the real network code with a fake ped turning in place; it
-prints the lobby code, the ping and every peer packet it receives. Two of them
-against the live nodes is the end-to-end test (create with one, join with the
-code on the other, each prints the other's ped), and it runs both natively
-(OpenSSL) and under Wine (SChannel), so the TLS path the game uses is the one
-that was tested:
-
-With the game running, `--bot` is the test that needs only one game. It joins
-the lobby the game created, reads where the game's player is from the relay,
-and walks the ped it stands in for in a slow circle around them, always facing
-them — no invented position, nothing sent until a real player has spoken:
-
-```sh
-./install.sh --bot ABC234
-```
-
-which is the same as `cargo run --bin multiprobe -- --join ABC234 --bot` with a
-day-long deadline. The node sees an ordinary player called `bot`, the mod spawns
-it like any other, and the terminal shows every packet it receives — the first
-place to look when no ped appears.
-
-**`synccheck` is the check that answers "is the sync right?"**, not "is anything
-coming?". It joins the lobby as an ordinary player, watches for the window it is
-given, and prints a report on what the host sends: whether exactly one player
-calls itself host, how often its packets come and how long the worst gap is,
-whether its position is a position, whether the clock, the weather and the
-wanted level ride in every packet and stay sane, how many pedestrians and cars
-it replicates and how often, whether any of them is outside `ent_radius` or
-listed twice in one packet. Green lines are what holds, `warn` is something to
-look at, `FAIL` is a bug; it exits 1 if there is one, so it can be run in a loop
-or pasted into a report.
-
-```sh
-./install.sh --check ABC234
-cargo run --bin synccheck -- --join ABC234 --seconds 120
-```
-
-It sends its own ped, too, standing in a slow circle three metres round the
-host — so the host's game draws a player while the audit runs, which covers the
-other direction: if that ped appears, both halves of the relay work.
-
-The same probe as the Windows binary the mod ships as:
-
-```sh
-target/x86_64-pc-windows-msvc/release/multiprobe.exe --create --seconds 30
-```
 
 ## Limits
 
@@ -446,8 +337,6 @@ target/x86_64-pc-windows-msvc/release/multiprobe.exe --create --seconds 30
   menu when it is open, which is harmless.
 - The default `game_id` is `america`, the product the node list carries for this
   mod. A node that still only knows `gta-vi` will not take it.
-- A play run inside an isolated network namespace cannot reach the nodes; run it
-  on the real network.
 
 ## Verification note
 

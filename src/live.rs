@@ -26,7 +26,7 @@ pub struct Live {
 
 impl Live {
     /// `settings` and `status` may be empty: then the file is never read or
-    /// written and the settings stay what they were at startup (`multiprobe`).
+    /// written and the settings stay what they were at startup.
     pub fn new(settings: PathBuf, status: PathBuf, cfg: Config) -> Live {
         Live {
             settings,

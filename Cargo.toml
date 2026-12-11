@@ -13,14 +13,6 @@ name = "kerosene_multi"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "multiprobe"
-path = "src/bin/multiprobe.rs"
-
-[[bin]]
-name = "synccheck"
-path = "src/bin/synccheck.rs"
-
-[[bin]]
 name = "lanrelay"
 path = "src/bin/lanrelay.rs"
 
@@ -29,7 +21,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.145"
 sha1 = "0.10.6"
 base64 = "0.22.1"
-# Windows: SChannel (what Wine implements). Linux: OpenSSL, for the probe/tests.
+# Windows: SChannel (the system TLS).
 native-tls = "0.2.14"
 # Win32 is called directly (kernel32), so no windows-sys features to track.
 

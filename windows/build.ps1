@@ -4,13 +4,13 @@ Builds Kerosene Multi on Windows and packages it for other people.
   .\windows\build.ps1            -> dist\KeroseneMulti-<version>.zip
 
 Needs: Rust (https://rustup.rs) with the x86_64-pc-windows-msvc toolchain and the
-Visual Studio Build Tools ("Desktop development with C++").  No Wine, no bash.
+Visual Studio Build Tools ("Desktop development with C++").  Nothing else.
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# What install.sh does for Linux, natively: a CPU level the game itself needs.
+# A CPU level the game itself needs (AVX2).
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
 cargo build --release --locked --lib --bin lanrelay
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
