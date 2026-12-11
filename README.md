@@ -9,6 +9,17 @@ The host's game runs a small server that passes each player's packets to the
 others, and its world (clock, weather, police, the street around it) is the one
 the others copy.
 
+> **En français** : voir [plus bas](#en-français).
+
+## What you need
+
+- GTA VI (America) on a launcher that loads ViceHook, with `ViceHook.dll` in its
+  `mods` folder.
+- Two PCs or more on the same local network (same box, same Wi-Fi, or a LAN
+  cable). No Internet connection is needed.
+- The same version of ViceLAN on every PC: download the zip from the
+  [Releases](https://github.com/CeDiBuG/Kerosene-lan-multiplayer/releases) page.
+
 ## Quick start
 
 1. Install on every PC (see [Install](#install)), then start the game.
@@ -188,6 +199,20 @@ The network thread never calls a native and the script fiber never blocks: the
 fiber writes the local player into `Shared` once a frame and reads the others
 back; the thread does the rest.
 
+## Troubleshooting
+
+| What you see | What to do |
+|---|---|
+| `no server at 192.168.x.x:7777` on the client | Check the host is hosting (F7 > HOST shows its address), that both PCs are on the same network, and that the host's firewall lets the game in (see [Quick start](#quick-start)). Open `http://<host address>:7777/` in a browser on the client: it answers `ViceLAN server ...` when the port is reachable. |
+| `no lobby XXXXXX on ...` | The code is wrong, or the host stopped hosting. Copy it again from the host's HOST tab. |
+| `cannot listen on port 7777` on the host | Something else uses the port (`ViceLAN-Server.exe`, another game). Close it, or pick another port on the HOST tab and give the others `IP:port`. |
+| F7 does nothing | Check `ViceHook.log` in the mods folder for a `ViceLAN` line. No line: the `.asi` is not in the folder the launcher loads. Another key: `menu_key=` in `ViceLAN\settings.ini`. |
+| The client stutters | See [If a client lags](#if-a-client-lags). |
+| Both players see the same character | The other player's model has not streamed in yet: it shows `ped_model` for up to 12 s. |
+
+`ViceHook.log`, next to the mods, says what the mod does: every connection,
+lobby, player joining or leaving, and error.
+
 ## Limits
 
 - Everyone must run the same version of the mod.
@@ -196,6 +221,29 @@ back; the thread does the rest.
 - The code keeps strangers on the same network out of the lobby by mistake, not
   on purpose: there is no encryption and no password. Play on a network you
   trust.
+
+## En français
+
+**ViceLAN** est un mod multijoueur en réseau local pour GTA VI (America) sur
+ViceHook. Pas d'Internet, pas de compte.
+
+1. **Installer** sur chaque PC, jeu fermé : décompresser le zip des
+   [Releases](https://github.com/CeDiBuG/Kerosene-lan-multiplayer/releases), puis
+   dans PowerShell, dans ce dossier : `.\install.ps1`
+   (ou `.\install.ps1 -Mods "J:\chemin\vers\launcher\mods"`).
+2. **Héberger** (un seul PC) : **F7**, onglet **HOST**, **HOST A GAME**. Le menu
+   affiche l'adresse et le code à donner aux autres ; **COPY ADDRESS AND CODE**
+   les copie. Autoriser le jeu dans le pare-feu Windows (réseaux privés).
+3. **Rejoindre** (les autres PC) : **F7**, onglet **JOIN** (Q/E pour changer
+   d'onglet), taper l'adresse de l'hôte et le code, **JOIN**.
+
+Touches du menu : flèches pour se déplacer, Entrée pour choisir ou taper,
+Échap pour fermer, Ctrl+V pour coller. La saisie marche en AZERTY. **F8** cache
+la barre d'état, **Alt** maintenu affiche les joueurs.
+
+Si un PC rame : **F7 > OPTIONS**, baisser « Peds and cars shared » ou couper
+« Share the host's street ». En cas de souci, voir
+[Troubleshooting](#troubleshooting) et le fichier `ViceHook.log`.
 
 ## Credits and licence
 
